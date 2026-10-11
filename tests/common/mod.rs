@@ -84,7 +84,7 @@ pub fn sign(id: &str, kind: &str, payload: &str) -> String {
 /// A `SIG1:` envelope from `id`'s `kind` key, claiming `claim_did`'s identity.
 pub fn sig1(id: &str, kind: &str, claim: &str, payload: &str) -> String {
     encode_signature_envelope(&ApprovalWitness {
-        signer_did: did_of(claim),
+        signer_did: Some(did_of(claim)),
         signer_public_key: spki_published(id, kind).to_string(),
         signature: sign(id, kind, payload),
         sig_alg: Some("ES256".into()),

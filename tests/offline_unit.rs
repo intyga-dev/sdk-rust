@@ -794,7 +794,7 @@ fn delegation_receipt(nonce: &str) -> Value {
         requester_cannot_approve: false,
         signer_class: "human".into(),
     };
-    let payload = intyga_verify::canonical_delegation_payload(
+    let payload = intyga_verify::canonical_delegation_payload_with_tenant(
         &action.target,
         &action.action_type,
         &action.display,
@@ -806,6 +806,7 @@ fn delegation_receipt(nonce: &str) -> Value {
         nonce,
         "2026-10-06T11:00:00.123Z",
         "2026-10-06T13:00:00.123Z",
+        v()["bundle"]["tenantId"].as_str(),
     )
     .unwrap();
     let witness = |id: &str| {

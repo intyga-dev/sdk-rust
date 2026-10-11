@@ -29,10 +29,10 @@ use std::time::SystemTime;
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
 use intyga_verify::{
-    canonical_offline_intent_payload, verify_approval_receipt_with_options, verify_delegation,
-    ApprovalReceipt, ApprovalRequirement, ApprovalWitness, Expected, RequesterIdentity,
-    RequirementFloor, VerifiedDelegation, VerifyOptions, DIV_OFFLINE_INTENT_TYPE,
-    MAX_OFFLINE_WINDOW_MINUTES,
+    canonical_offline_intent_payload_with_tenant, verify_approval_receipt_with_options,
+    verify_delegation, ApprovalReceipt, ApprovalRequirement, ApprovalWitness, Expected,
+    RequesterIdentity, RequirementFloor, VerifiedDelegation, VerifyOptions,
+    DIV_OFFLINE_INTENT_TYPE, MAX_OFFLINE_WINDOW_MINUTES,
 };
 use p256::ecdsa::signature::Signer;
 use p256::ecdsa::{Signature, SigningKey};
@@ -123,6 +123,9 @@ pub struct OfflineChallenge {
     pub requirement: ApprovalRequirement,
     /// Which approvers are eligible, per the bundle policy (or the delegation) behind `requirement`.
     pub approver_dids: Vec<String>,
+    /// Trusted bundle tenant carried by a v2 challenge; absent for legacy v1 bundles.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tenant_id: Option<String>,
 }
 
 /// Optional inputs to [`create_offline_challenge`].
@@ -157,6 +160,13 @@ pub fn create_offline_challenge(
     requester: &RequesterIdentity,
     opts: &ChallengeOptions,
 ) -> Result<OfflineChallenge, String> {
+    let Some(tenant_id) = bundle
+        .tenant_id
+        .as_deref()
+        .filter(|tenant| !tenant.is_empty())
+    else {
+        return Err("the verified trust bundle must contain a non-empty tenantId".into());
+    };
     // DIV §3 Invariant 5 (Target Isolation): a blank target binds no execution environment, so the
     // approval would verify at every relying party that also asserts it.
     if js_trim(&action.target).is_empty() {
@@ -197,6 +207,9 @@ pub fn create_offline_challenge(
     // differ between sealing and use, so a delegation sealed against a permissive rule could
     // otherwise overwrite a strict rule's quorum with its own and still verify.
     if let Some(d) = &opts.delegation {
+        if d.tenant_id.as_deref() != Some(tenant_id) {
+            return Err("this delegation is not bound to the verified trust bundle tenant".into());
+        }
         if d.delegated_quorum < resolved.requirement.required_approvals {
             return Err(format!(
                 "this delegation would lower the quorum for \"{}\" from {} to {}. A delegation may narrow WHO approves, never HOW MANY (DIV §5a.5)",
@@ -214,7 +227,7 @@ pub fn create_offline_challenge(
         approver_dids = d.delegated_to.clone();
     }
 
-    let canonical_payload = canonical_offline_intent_payload(
+    let canonical_payload = canonical_offline_intent_payload_with_tenant(
         &action.target,
         &action.action_type,
         &action.display,
@@ -224,6 +237,7 @@ pub fn create_offline_challenge(
         &nonce,
         &challenged_at,
         &expires_at,
+        Some(tenant_id),
     )
     .map_err(|why| format!("the challenge cannot be canonicalized: {why}"))?;
 
@@ -244,6 +258,7 @@ pub fn create_offline_challenge(
         requester: requester.clone(),
         requirement,
         approver_dids,
+        tenant_id: bundle.tenant_id.clone(),
     })
 }
 
@@ -262,6 +277,8 @@ pub struct DecodedChallenge {
     pub nonce: String,
     pub challenged_at: String,
     pub expires_at: String,
+    /// Opaque tenant binding carried by v2, absent for legacy v1.
+    pub tenant_id: Option<String>,
 }
 
 /// Decode a `DIV1:` envelope for review by the signing tool.
@@ -339,7 +356,8 @@ pub fn decode_challenge_envelope(envelope: &str) -> Result<DecodedChallenge, Str
         _ => return Err(shape("requirement is not a JSON object")),
     };
 
-    let rebuilt = canonical_offline_intent_payload(
+    let tenant_id = parsed.get("tenantId").and_then(Value::as_str);
+    let rebuilt = canonical_offline_intent_payload_with_tenant(
         &target,
         &action_type,
         &display,
@@ -349,6 +367,7 @@ pub fn decode_challenge_envelope(envelope: &str) -> Result<DecodedChallenge, Str
         &nonce,
         &challenged_at,
         &expires_at,
+        tenant_id,
     )
     .map_err(|_| {
         "challenge payload carries values that cannot be canonicalized — refusing to sign it"
@@ -372,6 +391,7 @@ pub fn decode_challenge_envelope(envelope: &str) -> Result<DecodedChallenge, Str
         nonce,
         challenged_at,
         expires_at,
+        tenant_id: tenant_id.map(str::to_owned),
     })
 }
 
@@ -388,7 +408,7 @@ struct CompactSignature<'a> {
 /// Encode one approver's signature for the trip back to the relying party.
 pub fn encode_signature_envelope(witness: &ApprovalWitness) -> String {
     let compact = CompactSignature {
-        did: &witness.signer_did,
+        did: witness.signer_did.as_deref().unwrap_or_default(),
         key: &witness.signer_public_key,
         sig: &witness.signature,
         alg: witness.sig_alg.as_deref().unwrap_or("ES256"),
@@ -435,7 +455,7 @@ pub fn decode_signature_envelope(envelope: &str) -> Result<ApprovalWitness, Stri
         Some(_) => return Err("signature envelope alg must be a string".into()),
     };
     Ok(ApprovalWitness {
-        signer_did: did,
+        signer_did: Some(did),
         signer_public_key: key,
         signature: sig,
         sig_alg: Some(alg),
@@ -533,6 +553,16 @@ pub fn sign_challenge_envelope(
     if expiry <= now_ms(opts.as_of) {
         return Err("this challenge has already expired — ask for a fresh one".into());
     }
+    if !challenge
+        .tenant_id
+        .as_deref()
+        .is_some_and(|tenant| !tenant.is_empty())
+    {
+        return Err(
+            "legacy v1 offline challenges cannot be newly signed; tenant-bound v2 is required"
+                .into(),
+        );
+    }
     if !opts.signer_did.starts_with("did:") {
         return Err("signerDid must be a DID".into());
     }
@@ -547,7 +577,7 @@ pub fn sign_challenge_envelope(
             .map_err(|e| format!("could not encode the signer's public key: {e}"))?
     };
     let envelope = encode_signature_envelope(&ApprovalWitness {
-        signer_did: opts.signer_did.clone(),
+        signer_did: Some(opts.signer_did.clone()),
         signer_public_key: STANDARD.encode(spki.as_bytes()),
         signature: STANDARD.encode(signature.to_bytes()),
         sig_alg: Some("ES256".into()),
@@ -711,7 +741,8 @@ pub fn use_offline_approval(
     // ones who must have signed that entitlement away.
     let mut delegation: Option<VerifiedDelegation> = None;
     if let Some(dir) = &opts.delegation_dir {
-        let (found, reason) = find_delegation(dir, &bundle, expected, opts.as_of);
+        let (found, reason) =
+            find_delegation(dir, &bundle, expected, &opts.requester_did, opts.as_of);
         if let Some(reason) = reason {
             opts.warn(&format!("⚠ OFFLINE APPROVAL: {reason}"));
         }
@@ -765,6 +796,7 @@ pub fn use_offline_approval(
             nonce: challenge.nonce.clone(),
             action_type: expected.action_type.clone(),
             params: expected.params.clone(),
+            requester_did: Some(opts.requester_did.clone()),
             // Restricted to the approvers eligible for THIS action. The one place offline signing
             // keys count: this receipt is a div-offline-intent.
             approvers: approver_anchor(
@@ -773,6 +805,7 @@ pub fn use_offline_approval(
                 BundleAnchorPurpose::OfflineIntent,
             ),
             requirement: Some(requirement_floor_of(&ordinary.requirement)),
+            tenant_id: bundle.tenant_id.clone(),
         },
         &VerifyOptions {
             allow_offline: true,
@@ -798,7 +831,8 @@ pub fn use_offline_approval(
     // Buffer BEFORE redeeming: a crash between the two must leave a pending record behind. A spurious
     // record reconciles harmlessly; the other order could leave a redeemed, executed approval
     // invisible to reconciliation forever.
-    buffer_for_reconciliation(&challenge, &receipt, delegation.as_ref(), opts);
+    buffer_for_reconciliation(&challenge, &receipt, delegation.as_ref(), opts)
+        .map_err(|_| "could not buffer offline approval for reconciliation".to_string())?;
     if !store.redeem(&challenge.nonce) {
         clear_pending_approval(
             &challenge.nonce,
@@ -860,6 +894,7 @@ fn find_delegation(
     dir: &Path,
     bundle: &TrustBundle,
     expected: &OfflineAction,
+    requester_did: &str,
     as_of: Option<SystemTime>,
 ) -> (Option<VerifiedDelegation>, Option<String>) {
     let Some(resolved) = requirement_for(bundle, &expected.action_type, &expected.display) else {
@@ -880,7 +915,13 @@ fn find_delegation(
     for (name, file) in files {
         let Some(receipt) = std::fs::read_to_string(&file)
             .ok()
-            .and_then(|text| serde_json::from_str::<ApprovalReceipt>(&text).ok())
+            .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+            .and_then(|value| {
+                serde_json::from_value::<ApprovalReceipt>(
+                    value.get("receipt").cloned().unwrap_or(value),
+                )
+                .ok()
+            })
         else {
             rejected.push(format!("{name}: unreadable"));
             continue;
@@ -893,6 +934,7 @@ fn find_delegation(
                 nonce: String::new(),
                 action_type: expected.action_type.clone(),
                 params: expected.params.clone(),
+                requester_did: Some(requester_did.to_string()),
                 // The ORDINARY approver set — whoever may approve this action is who must have
                 // delegated it. Ordinary keys only: an offline signing key never seals a delegation.
                 approvers: approver_anchor(
@@ -903,9 +945,12 @@ fn find_delegation(
                 // §5a.5: the sealing requirement may not be weaker than the ordinary rule. The AAGUID
                 // comparison below stays, because the floor does not cover allowedAaguids.
                 requirement: Some(requirement_floor_of(ordinary)),
+                tenant_id: bundle.tenant_id.clone(),
             },
             &VerifyOptions {
                 as_of_unix_secs: as_of.map(|t| unix_ms(t).div_euclid(1_000)),
+                expected_origin: bundle.webauthn.as_ref().map(|p| p.origin.clone()),
+                expected_rp_id: bundle.webauthn.as_ref().map(|p| p.rp_id.clone()),
                 ..Default::default()
             },
         );
@@ -1000,15 +1045,13 @@ fn buffer_dir_of(bundle_dir: &Path, buffer_dir: Option<&Path>) -> PathBuf {
     buffer_dir.map_or_else(|| bundle_dir.join(PENDING_DIR), Path::to_path_buf)
 }
 
-/// Record the approval so it can be reported when the gateway is reachable again. Best effort by
-/// design — a buffering failure must never block the emergency action — and warned about loudly,
-/// because an unrecorded approval is exactly what reconciliation exists to surface.
+/// Record the approval. Failure propagates before redemption: an unrecorded action is refused.
 fn buffer_for_reconciliation(
     challenge: &OfflineChallenge,
     receipt: &ApprovalReceipt,
     delegation: Option<&VerifiedDelegation>,
     opts: &OfflineApprovalOptions<'_>,
-) {
+) -> Result<(), String> {
     let record = PendingApproval {
         nonce: challenge.nonce.clone(),
         target: challenge.target.clone(),
@@ -1018,7 +1061,7 @@ fn buffer_for_reconciliation(
         receipt: receipt.clone(),
         delegation_nonce: delegation.map(|d| d.nonce.clone()),
     };
-    let written = (|| -> Result<(), String> {
+    (|| -> Result<(), String> {
         if !is_path_safe_nonce(&challenge.nonce) {
             return Err("nonce is not a safe path segment".into());
         }
@@ -1029,13 +1072,7 @@ fn buffer_for_reconciliation(
             &dir.join(format!("{}.json", challenge.nonce)),
             format!("{json}\n").as_bytes(),
         )
-    })();
-    if let Err(why) = written {
-        opts.warn(&format!(
-            "⚠ OFFLINE APPROVAL: could not buffer {} for reconciliation ({why}). Report this manually — an unreported approval is indistinguishable from an unauthorized one.",
-            challenge.nonce
-        ));
-    }
+    })()
 }
 
 /// The readable records with their paths, and the names of files that could not be read as one.

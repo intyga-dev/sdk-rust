@@ -367,6 +367,7 @@ pub(crate) fn write_private_file(file: &Path, contents: &[u8]) -> Result<(), Str
         repair_mode(&temp, PRIVATE_FILE_MODE);
         fs::rename(&temp, file)?;
         repair_mode(file, PRIVATE_FILE_MODE);
+        sync_private_dir(dir)?;
         Ok(())
     })();
     // After a successful rename the temporary is gone and this is a harmless NotFound.
@@ -396,7 +397,15 @@ pub(crate) fn create_private_marker(file: &Path, contents: &str) -> bool {
         use std::os::unix::fs::PermissionsExt;
         let _ = handle.set_permissions(fs::Permissions::from_mode(PRIVATE_FILE_MODE));
     }
-    true
+    handle.sync_all().is_ok() && sync_private_dir(parent_of(file)).is_ok()
+}
+
+fn sync_private_dir(dir: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    for entry in [dir, parent_of(dir)] {
+        fs::File::open(entry)?.sync_all()?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

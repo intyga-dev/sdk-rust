@@ -102,6 +102,14 @@ pub struct BundlePolicy {
     pub approver_dids: Vec<String>,
 }
 
+/// WebAuthn expectations pinned by the bundle signature, never inferred from a receipt.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BundleWebAuthn {
+    pub origin: String,
+    pub rp_id: String,
+}
+
 /// A verified trust bundle (the JWS payload).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -112,6 +120,8 @@ pub struct TrustBundle {
     pub bundle_type: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tenant_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub webauthn: Option<BundleWebAuthn>,
     pub approvers: Vec<BundleApprover>,
     pub policy: Vec<BundlePolicy>,
     pub unmatched_action_policy: UnmatchedActionPolicy,
@@ -362,6 +372,22 @@ pub fn verify_trust_bundle(
     {
         return Err("unsupported trust bundle type or version".into());
     }
+    if !raw
+        .get("tenantId")
+        .and_then(Value::as_str)
+        .is_some_and(|tenant| !tenant.is_empty())
+    {
+        return Err("trust bundle requires a non-empty tenantId".into());
+    }
+    if let Some(pins) = raw.get("webauthn") {
+        if !["origin", "rpId"].iter().all(|k| {
+            pins.get(k)
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.is_empty())
+        }) {
+            return Err("invalid trust bundle WebAuthn expectations".into());
+        }
+    }
     if !matches!(
         raw.get("unmatchedActionPolicy").and_then(Value::as_str),
         Some("DENY" | "BASELINE")
@@ -487,15 +513,20 @@ pub fn load_trust_bundle(
 /// identities. Flattening every key into one allowlist would let one approver holding a software key
 /// and two passkeys satisfy a 3-of-N quorum alone.
 ///
-/// `limit_to_dids` narrows the eligible set (never widens it). [`BundleAnchorPurpose::Ordinary`]
-/// never admits an offline signing key; pass `OfflineIntent` only when the receipt being verified is
-/// a `div-offline-intent` — a bare offline key that could seal a delegation would hand its holder the
-/// approval authority the delegation transfers.
+/// `limit_to_dids` narrows the eligible set (never widens it). [`BundleAnchorPurpose::OfflineIntent`]
+/// requires an explicit restriction; omission returns an empty anchor so all offline keys in a
+/// tenant bundle cannot become eligible merely because the caller omitted this action's approvers.
 pub fn approver_anchor(
     bundle: &TrustBundle,
     limit_to_dids: Option<&[String]>,
     purpose: BundleAnchorPurpose,
 ) -> ApproverTrustAnchor {
+    if purpose == BundleAnchorPurpose::OfflineIntent && limit_to_dids.is_none() {
+        return ApproverTrustAnchor::DidsMultiKey {
+            dids: Vec::new(),
+            resolve: Box::new(|_| Vec::new()),
+        };
+    }
     let mut dids: Vec<String> = Vec::new();
     let mut by_did: HashMap<String, Vec<String>> = HashMap::new();
     for approver in bundle
@@ -572,4 +603,64 @@ pub fn requirement_for(
         },
         approver_dids: winner.approver_dids.clone(),
     })
+}
+
+#[cfg(test)]
+mod tenant_binding_tests {
+    use super::*;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use base64::Engine as _;
+    use rsa::pkcs1v15::SigningKey;
+    use rsa::signature::{SignatureEncoding, Signer};
+    use rsa::traits::PublicKeyParts;
+    use rsa::RsaPrivateKey;
+    use sha2::Sha256;
+
+    fn unsigned_base64url(bytes: &[u8]) -> String {
+        let bytes = bytes.strip_prefix(&[0]).unwrap_or(bytes);
+        URL_SAFE_NO_PAD.encode(bytes)
+    }
+
+    fn jws(payload: &Value, key: &RsaPrivateKey) -> (String, Value) {
+        let header = URL_SAFE_NO_PAD.encode(br#"{"alg":"RS256"}"#);
+        let payload = URL_SAFE_NO_PAD.encode(serde_json::to_vec(payload).unwrap());
+        let signing_input = format!("{header}.{payload}");
+        let signature: rsa::pkcs1v15::Signature =
+            SigningKey::<Sha256>::new(key.clone()).sign(signing_input.as_bytes());
+        let token = format!(
+            "{signing_input}.{}",
+            URL_SAFE_NO_PAD.encode(signature.to_bytes())
+        );
+        let public = key.to_public_key();
+        let jwk = serde_json::json!({
+            "kty": "RSA",
+            "n": unsigned_base64url(&public.n().to_bytes_be()),
+            "e": unsigned_base64url(&public.e().to_bytes_be()),
+        });
+        (token, jwk)
+    }
+
+    #[test]
+    fn signed_bundle_requires_nonempty_tenant() {
+        let source: Value = serde_json::from_str(include_str!(
+            "../vectors/offline-approval-vectors.json"
+        ))
+        .unwrap();
+        let key = RsaPrivateKey::new(&mut rsa::rand_core::OsRng, 2048).unwrap();
+        for tenant in [None, Some("")] {
+            let mut payload = source["bundle"].clone();
+            let object = payload.as_object_mut().unwrap();
+            match tenant {
+                None => {
+                    object.remove("tenantId");
+                }
+                Some(value) => {
+                    object.insert("tenantId".into(), Value::String(value.into()));
+                }
+            }
+            let (token, jwk) = jws(&payload, &key);
+            let error = verify_trust_bundle(&token, &jwk, None).unwrap_err();
+            assert!(error.contains("non-empty tenantId"), "{error}");
+        }
+    }
 }

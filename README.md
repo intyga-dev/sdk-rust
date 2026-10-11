@@ -61,7 +61,11 @@ let expected = Expected {
     nonce: r.nonce.clone().ok_or("approved with no nonce")?,
     action_type: "wipe_production".into(),
     params: params.clone(),
+    requester_did: None,
     approvers: trusted_approver_anchor(),
+    requirement: None,
+    // The expected tenant comes from this relying party's own configuration.
+    tenant_id: Some(std::env::var("INTYGA_TENANT_ID")?),
 };
 // REQUIRED for passkey receipts (the normal flow): the approval console's exact origin and RP ID,
 // from the trust-anchor file exported in the console (its `webauthn` block).
@@ -136,6 +140,9 @@ client.reconcile_offline_approvals("/etc/myservice/intyga", None)?;
   `pending_approvals`, `clear_pending_approval`.
 - **Trust-anchor files:** `parse_trust_anchor_file(text, TrustAnchorPurpose::Online | Offline)`,
   `trust_anchor_approvers`.
+
+`approver_anchor` requires `Some(eligible_dids)` for `BundleAnchorPurpose::OfflineIntent`; `None`
+returns an empty anchor. `Ordinary` retains `None` as an intentional unrestricted anchor.
 
 The on-disk layout (`trust-bundle.jws`, `gateway-key.jwk.json`, `.redeemed/`, `.pending/`) is shared
 with the other INTYGA SDKs, so tools in different languages can use one directory.

@@ -7,7 +7,7 @@ mod common;
 
 use std::cell::Cell;
 
-use base64::engine::general_purpose::STANDARD;
+use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine as _;
 use common::*;
 use intyga_sdk::{
@@ -104,11 +104,23 @@ fn bundle_anchor() {
         let anchor = approver_anchor(&b, limit.as_deref(), purpose);
         let probe: Vec<String> = c["expect"]["keys"]
             .as_object()
-            .unwrap()
-            .keys()
-            .cloned()
-            .collect();
+            .map(|keys| keys.keys().cloned().collect())
+            .unwrap_or_else(|| {
+                b.approvers
+                    .iter()
+                    .map(|approver| approver.did.clone())
+                    .collect()
+            });
         let (dids, keys) = anchor_view(&anchor, &probe);
+        if !ok(c) {
+            assert_eq!(dids, json!([]), "{} must fail closed", name(c));
+            assert!(
+                keys.values().all(Value::is_null),
+                "{} resolved a key after refusal: {keys:?}",
+                name(c)
+            );
+            continue;
+        }
         assert_eq!(dids, c["expect"]["dids"], "{c}");
         assert_eq!(Value::Object(keys), c["expect"]["keys"], "{c}");
     }
@@ -144,12 +156,16 @@ fn trust_anchor_file() {
                 panic!("expected a DID-mode multi-key anchor");
             };
             let (dids, keys) = anchor_view(&anchor, &dids.clone());
-            json!({
+            let mut got = json!({
                 "purpose": parsed.purpose.as_str(),
                 "epoch": parsed.epoch,
                 "dids": dids,
                 "keys": keys,
-            })
+            });
+            if let Some(tenant_id) = &parsed.tenant_id {
+                got["tenantId"] = json!(tenant_id);
+            }
+            got
         });
         assert_eq!(got.is_ok(), ok(c), "{}: {:?}", name(c), got.as_ref().err());
         if let Ok(got) = got {
@@ -163,6 +179,10 @@ fn create_challenge() {
     let b = bundle();
     for c in cases("createChallenge") {
         let input = &c["input"];
+        let mut case_bundle = b.clone();
+        if let Some(tenant) = input.get("bundleTenantId") {
+            case_bundle.tenant_id = tenant.as_str().map(str::to_owned);
+        }
         let action = OfflineAction {
             target: str_of(&input["target"]).into(),
             action_type: str_of(&input["actionType"]).into(),
@@ -179,6 +199,7 @@ fn create_challenge() {
             action_type: action.action_type.clone(),
             params: action.params.clone(),
             signers: Vec::new(),
+            tenant_id: d.get("tenantId").and_then(Value::as_str).map(str::to_owned),
             ..Default::default()
         });
         // `window_minutes` is an integer, so a fractional window (`fractional-window`, 2.5) cannot
@@ -203,7 +224,7 @@ fn create_challenge() {
         };
         let r = window_minutes.and_then(|window_minutes| {
             create_offline_challenge(
-                &b,
+                &case_bundle,
                 &action,
                 &requester,
                 &ChallengeOptions {
@@ -261,6 +282,18 @@ fn signature_envelope() {
             assert_eq!(witness_view(&w), c["witness"], "{}", name(c));
         }
     }
+    let missing_identity = ApprovalWitness {
+        signer_did: None,
+        signer_public_key: "key".into(),
+        signature: "signature".into(),
+        sig_alg: Some("ES256".into()),
+        authenticator_data: None,
+        client_data_json: None,
+    };
+    assert!(
+        decode_signature_envelope(&encode_signature_envelope(&missing_identity)).is_err(),
+        "an archival witness without signerDid must not become a usable offline signature"
+    );
 }
 
 #[test]
@@ -282,7 +315,12 @@ fn sign_challenge() {
         let Ok(signed) = r else { continue };
         let w = decode_signature_envelope(&signed.envelope).unwrap();
         let expect = &c["expect"];
-        assert_eq!(w.signer_did, str_of(&expect["signerDid"]), "{}", name(c));
+        assert_eq!(
+            w.signer_did.as_deref(),
+            Some(str_of(&expect["signerDid"])),
+            "{}",
+            name(c)
+        );
         assert_eq!(
             w.signer_public_key,
             str_of(&expect["signerPublicKey"]),
@@ -309,19 +347,75 @@ fn sign_challenge() {
 }
 
 #[test]
+fn legacy_offline_challenge_can_be_decoded_but_not_newly_signed() {
+    let valid = cases("challengeEnvelope")
+        .iter()
+        .find(|c| name(c) == "valid")
+        .unwrap();
+    let envelope = str_of(&valid["envelope"]);
+    let payload = String::from_utf8(
+        URL_SAFE_NO_PAD
+            .decode(envelope.strip_prefix("DIV1:").unwrap())
+            .unwrap(),
+    )
+    .unwrap();
+    let tenant = v()["bundle"]["tenantId"].as_str().unwrap();
+    let tenant_field = format!("\"tenantId\":\"{tenant}\",");
+    let legacy_payload = payload
+        .replace(&tenant_field, "")
+        .replace("\"v\":2", "\"v\":1");
+    assert_ne!(legacy_payload, payload);
+    let legacy_envelope = format!("DIV1:{}", URL_SAFE_NO_PAD.encode(legacy_payload.as_bytes()));
+    assert!(decode_challenge_envelope(&legacy_envelope).is_ok());
+    let err = sign_challenge_envelope(
+        &legacy_envelope,
+        &SignOptions {
+            private_key: OfflineSigningKey::P256(key_from_seed(seed_of("alice", "offline"))),
+            signer_did: "did:intyga:alice".into(),
+            as_of: Some(at("2026-10-06T12:00:00.123Z")),
+        },
+    )
+    .unwrap_err();
+    assert!(err.contains("legacy v1 offline challenges"), "{err}");
+}
+
+#[test]
 fn offline_approval() {
     for c in cases("offlineApproval") {
         let dir = bundle_dir("vectors");
-        let delegation_dir = c["delegation"].as_str().map(|which| {
+        if let Some(jws) = c["bundleJws"].as_str() {
+            std::fs::write(dir.path().join("trust-bundle.jws"), jws).unwrap();
+        }
+        let delegation_dir = if let Some(artifacts) = c["delegationArtifacts"].as_array() {
             let d = dir.path().join("delegations");
             std::fs::create_dir(&d).unwrap();
-            std::fs::write(
-                d.join(format!("{which}.json")),
-                serde_json::to_string(&v()["delegations"][which]).unwrap(),
-            )
-            .unwrap();
-            d
-        });
+            for (index, artifact) in artifacts.iter().enumerate() {
+                std::fs::write(
+                    d.join(format!("00-invalid-{index:02}.json")),
+                    serde_json::to_string(artifact).unwrap(),
+                )
+                .unwrap();
+            }
+            if let Some(which) = c["delegation"].as_str() {
+                std::fs::write(
+                    d.join(format!("{which}.json")),
+                    serde_json::to_string(&v()["delegations"][which]).unwrap(),
+                )
+                .unwrap();
+            }
+            Some(d)
+        } else {
+            c["delegation"].as_str().map(|which| {
+                let d = dir.path().join("delegations");
+                std::fs::create_dir(&d).unwrap();
+                std::fs::write(
+                    d.join(format!("{which}.json")),
+                    serde_json::to_string(&v()["delegations"][which]).unwrap(),
+                )
+                .unwrap();
+                d
+            })
+        };
         let action = OfflineAction {
             target: str_of(&c["action"]["target"]).into(),
             action_type: str_of(&c["action"]["actionType"]).into(),
@@ -329,29 +423,45 @@ fn offline_approval() {
             params: c["action"]["params"].clone(),
         };
         let collected = Cell::new(false);
-        let mut opts =
-            OfflineApprovalOptions::new(dir.path(), str_of(&v()["requesterDid"]), |challenge| {
-                collected.set(true);
-                Ok(c["signers"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .map(|s| match s.get("raw") {
-                        Some(raw) => str_of(raw).to_string(),
-                        None => {
-                            let id = str_of(&s["person"]);
-                            let claim = s.get("claimDid").map_or(id, str_of);
-                            sig1(id, str_of(&s["key"]), claim, &challenge.canonical_payload)
-                        }
-                    })
-                    .collect())
-            });
+        let requester_did = c["requesterDid"]
+            .as_str()
+            .unwrap_or_else(|| str_of(&v()["requesterDid"]));
+        let mut opts = OfflineApprovalOptions::new(dir.path(), requester_did, |challenge| {
+            collected.set(true);
+            Ok(c["signers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|s| match s.get("raw") {
+                    Some(raw) => str_of(raw).to_string(),
+                    None => {
+                        let id = str_of(&s["person"]);
+                        let claim = s.get("claimDid").map_or(id, str_of);
+                        sig1(id, str_of(&s["key"]), claim, &challenge.canonical_payload)
+                    }
+                })
+                .collect())
+        });
         opts.delegation_dir = delegation_dir;
+        if c["bufferFailure"].as_bool() == Some(true) {
+            let buffer = dir.path().join("not-a-directory");
+            std::fs::write(&buffer, "buffer failure").unwrap();
+            opts.buffer_dir = Some(buffer);
+        }
         opts.as_of = Some(at(str_of(&c["asOf"])));
         opts.warn = Some(Box::new(|_: &str| {}));
 
         let r = use_offline_approval(&action, &opts);
         assert_eq!(r.is_ok(), ok(c), "{}: {:?}", name(c), r.as_ref().err());
+        if c["bufferFailure"].as_bool() == Some(true) {
+            assert!(r.as_ref().unwrap_err().contains("could not buffer"));
+            assert_eq!(
+                std::fs::read_dir(dir.path().join(".redeemed"))
+                    .unwrap()
+                    .count(),
+                0
+            );
+        }
         let Ok(approval) = r else { continue };
         assert!(collected.get());
         let mut signers = approval.signers.clone();

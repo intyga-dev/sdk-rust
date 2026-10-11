@@ -28,13 +28,12 @@ pub use approval_policy::{
 };
 pub use offline::{
     assemble_offline_receipt, clear_pending_approval, create_offline_challenge,
-    decode_challenge_envelope, decode_signature_envelope, encode_signature_envelope,
-    iso_timestamp, parse_timestamp, pending_approvals, sign_challenge_envelope,
-    use_offline_approval, verification_code, ChallengeOptions, CollectSignatures,
-    DecodedChallenge, FileRedemptionStore, OfflineAction, OfflineApproval,
-    OfflineApprovalOptions, OfflineChallenge, OfflineSigningKey, PendingApproval,
-    RedemptionStore, SignOptions, SignedChallenge, WarnSink, CHALLENGE_ENVELOPE_PREFIX,
-    DEFAULT_OFFLINE_WINDOW_MINUTES, SIGNATURE_ENVELOPE_PREFIX,
+    decode_challenge_envelope, decode_signature_envelope, encode_signature_envelope, iso_timestamp,
+    parse_timestamp, pending_approvals, sign_challenge_envelope, use_offline_approval,
+    verification_code, ChallengeOptions, CollectSignatures, DecodedChallenge, FileRedemptionStore,
+    OfflineAction, OfflineApproval, OfflineApprovalOptions, OfflineChallenge, OfflineSigningKey,
+    PendingApproval, RedemptionStore, SignOptions, SignedChallenge, WarnSink,
+    CHALLENGE_ENVELOPE_PREFIX, DEFAULT_OFFLINE_WINDOW_MINUTES, SIGNATURE_ENVELOPE_PREFIX,
 };
 pub use trust_anchor::{
     parse_trust_anchor_file, trust_anchor_approvers, TrustAnchorFile, TrustAnchorPurpose,
@@ -280,7 +279,11 @@ enum CallError {
     /// No HTTP response was received ([`TransportError::NoResponse`]).
     NoResponse(String),
     /// The gateway answered with a non-2xx status. `message` is the full error text.
-    Status { status: u16, body: String, message: String },
+    Status {
+        status: u16,
+        body: String,
+        message: String,
+    },
     /// A response whose body could not be read, or a 2xx whose body is not what the gateway sends —
     /// a proxy page, a truncated response.
     BadResponse(String),
@@ -466,13 +469,18 @@ impl<T: Transport> Client<T> {
         opts: &AuthorizeOptions,
     ) -> Result<AuthorizeResponse, CallError> {
         // `String.prototype.trim`, as every INTYGA client trims the target it sends.
-        let target = opts.target.as_deref().map(support::js_trim).filter(|t| !t.is_empty()).ok_or_else(|| {
-            CallError::Local(
-                "intyga: AuthorizeOptions.target is required (DIV Target Isolation): name the \
+        let target = opts
+            .target
+            .as_deref()
+            .map(support::js_trim)
+            .filter(|t| !t.is_empty())
+            .ok_or_else(|| {
+                CallError::Local(
+                    "intyga: AuthorizeOptions.target is required (DIV Target Isolation): name the \
                  relying party / execution environment this approval is bound to"
-                    .to_string(),
-            )
-        })?;
+                        .to_string(),
+                )
+            })?;
         let mut body = json!({
             "target": target,
             "actionDescription": action_description,
@@ -592,7 +600,9 @@ impl<T: Transport> Client<T> {
             timeout_seconds: Some((timeout.as_secs_f64().ceil()) as u64),
             ..opts.authorize.clone()
         };
-        let deadline = Instant::now().checked_add(timeout).ok_or("approval timeout is too large")?;
+        let deadline = Instant::now()
+            .checked_add(timeout)
+            .ok_or("approval timeout is too large")?;
         let auth_res = match self.authorize_inner(action_description, &authorize) {
             Ok(r) => r,
             // Could not even raise the challenge — the clearest "gateway is unreachable" signal
@@ -611,8 +621,11 @@ impl<T: Transport> Client<T> {
         let nonce = auth_res.nonce;
 
         let expired = || ApprovalResult {
-            status: ApprovalStatus::Expired, signature_hash: None, receipt: None,
-            nonce: Some(nonce.clone()), agent_context: auth_res.agent_context.clone(),
+            status: ApprovalStatus::Expired,
+            signature_hash: None,
+            receipt: None,
+            nonce: Some(nonce.clone()),
+            agent_context: auth_res.agent_context.clone(),
         };
         let mut consecutive_errors = 0u32;
         // The first error in the current streak that was NOT "could not ask" (a 4xx, an unreadable
@@ -621,11 +634,15 @@ impl<T: Transport> Client<T> {
         // quiet was reached, and its answer was not an outage. A successful poll clears it.
         let mut streak_refusal: Option<String> = None;
         loop {
-            if Instant::now() >= deadline { return Ok(expired()); }
+            if Instant::now() >= deadline {
+                return Ok(expired());
+            }
             // A human approval can outlast a transient 502 — don't discard the whole wait over one bad poll.
             match self.status_inner(&nonce) {
                 Ok(mut r) => {
-                    if Instant::now() >= deadline { return Ok(expired()); }
+                    if Instant::now() >= deadline {
+                        return Ok(expired());
+                    }
                     consecutive_errors = 0;
                     streak_refusal = None;
                     if r.status != ApprovalStatus::Pending {
@@ -676,7 +693,11 @@ impl<T: Transport> Client<T> {
 
     /// Public witness lookup: has this document hash been signed, by whom, and when?
     pub fn verify(&mut self, document_hash: &str) -> Result<VerifyResult, String> {
-        let url = format!("{}/verify/{}", self.opts.gateway_url, urlencode(document_hash));
+        let url = format!(
+            "{}/verify/{}",
+            self.opts.gateway_url,
+            urlencode(document_hash)
+        );
         let res = self
             .transport
             .request("GET", &url, &[], None)
@@ -710,9 +731,9 @@ impl<T: Transport> Client<T> {
         let mut report = ReconcileReport::default();
         for name in unreadable {
             report.failed += 1;
-            report
-                .reasons
-                .push(format!("{name}: unreadable pending record — report it by hand"));
+            report.reasons.push(format!(
+                "{name}: unreadable pending record — report it by hand"
+            ));
         }
         for (file, record) in records {
             // The full receipt travels with the report so the gateway can RE-VERIFY the approval
@@ -887,7 +908,11 @@ fn validate_gateway_url(raw: &str) -> Result<String, String> {
 fn is_loopback_host(host_port: &str) -> bool {
     let host = if let Some(v6) = host_port.strip_prefix('[') {
         match v6.split_once(']') {
-            Some((addr, _)) => return addr.parse::<std::net::Ipv6Addr>().is_ok_and(|a| a.is_loopback()),
+            Some((addr, _)) => {
+                return addr
+                    .parse::<std::net::Ipv6Addr>()
+                    .is_ok_and(|a| a.is_loopback())
+            }
             None => return false,
         }
     } else {
@@ -896,7 +921,8 @@ fn is_loopback_host(host_port: &str) -> bool {
     if host.eq_ignore_ascii_case("localhost") {
         return true;
     }
-    host.parse::<std::net::Ipv4Addr>().is_ok_and(|a| a.octets()[0] == 127)
+    host.parse::<std::net::Ipv4Addr>()
+        .is_ok_and(|a| a.octets()[0] == 127)
 }
 
 /// The built-in blocking HTTP transport, backed by `ureq`.
@@ -916,7 +942,10 @@ impl Transport for UreqTransport {
         headers: &[(&str, &str)],
         body: Option<&str>,
     ) -> Result<HttpResponse, TransportError> {
-        let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(30)).redirects(0).build();
+        let agent = ureq::AgentBuilder::new()
+            .timeout(Duration::from_secs(30))
+            .redirects(0)
+            .build();
         let mut req = agent.request(method, url);
         for (k, v) in headers {
             req = req.set(k, v);
@@ -1118,7 +1147,8 @@ mod tests {
                 ..Default::default()
             },
             transport,
-        ).unwrap();
+        )
+        .unwrap();
         client
             .authorize(
                 "wire",
@@ -1153,13 +1183,25 @@ mod tests {
             vec![(200, r#"{"nonce":"n_1","status":"PENDING"}"#)],
         );
         let mut client = Client::with_transport(
-            ClientOptions { gateway_url: "https://gw.example".into(), token: Some("t".into()), ..Default::default() },
+            ClientOptions {
+                gateway_url: "https://gw.example".into(),
+                token: Some("t".into()),
+                ..Default::default()
+            },
             transport,
-        ).unwrap();
-        let with = |target: &str| AuthorizeOptions { target: Some(target.into()), ..Default::default() };
-        client.authorize("wire", &with("\u{feff} prod\u{3000}")).unwrap();
+        )
+        .unwrap();
+        let with = |target: &str| AuthorizeOptions {
+            target: Some(target.into()),
+            ..Default::default()
+        };
+        client
+            .authorize("wire", &with("\u{feff} prod\u{3000}"))
+            .unwrap();
         // A BOM and spaces alone are blank to every INTYGA client.
-        assert!(client.authorize("wire", &with("\u{feff} \u{2028}")).is_err());
+        assert!(client
+            .authorize("wire", &with("\u{feff} \u{2028}"))
+            .is_err());
         let bodies = client.transport.seen_bodies.borrow();
         assert_eq!(bodies.len(), 1);
         let sent: Value = serde_json::from_str(bodies[0].as_ref().unwrap()).unwrap();
@@ -1182,13 +1224,21 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let server = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
-            stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
             let mut buf = [0u8; 4096];
             let _ = stream.read(&mut buf).unwrap();
             stream.write_all(b"HTTP/1.1 307 Temporary Redirect\r\nLocation: /sink\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
         });
-        let result = UreqTransport.request("POST", &format!("http://{addr}/oauth/token"),
-            &[("authorization", "Basic test")], None).unwrap();
+        let result = UreqTransport
+            .request(
+                "POST",
+                &format!("http://{addr}/oauth/token"),
+                &[("authorization", "Basic test")],
+                None,
+            )
+            .unwrap();
         assert_eq!(result.status, 307);
         server.join().unwrap();
     }
@@ -1201,7 +1251,9 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let server = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
-            stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
             let mut buf = [0u8; 4096];
             let _ = stream.read(&mut buf).unwrap();
             stream.write_all(response).unwrap();
@@ -1218,7 +1270,8 @@ mod tests {
         let (addr, server) = serve_once(
             b"HTTP/1.1 403 Forbidden\r\nContent-Length: 6\r\nConnection: close\r\n\r\ndenied",
         );
-        let refused = UreqTransport.request("GET", &format!("http://{addr}/authorize/n"), &[], None);
+        let refused =
+            UreqTransport.request("GET", &format!("http://{addr}/authorize/n"), &[], None);
         let refused = refused.expect("a 4xx must come back as Ok(HttpResponse)");
         assert_eq!((refused.status, refused.body.as_str()), (403, "denied"));
         server.join().unwrap();
@@ -1226,7 +1279,8 @@ mod tests {
         let (addr, server) = serve_once(
             b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\n\xff\xfe\xfd\xfc",
         );
-        let unreadable = UreqTransport.request("GET", &format!("http://{addr}/authorize/n"), &[], None);
+        let unreadable =
+            UreqTransport.request("GET", &format!("http://{addr}/authorize/n"), &[], None);
         assert!(
             matches!(unreadable, Err(TransportError::UnreadableBody(_))),
             "{:?}",
@@ -1247,7 +1301,10 @@ mod tests {
         server.join().unwrap();
 
         // A port nothing listens on: the connection is refused, so no response was received.
-        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        let closed = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
         let down = UreqTransport.request("GET", &format!("http://{closed}/authorize/n"), &[], None);
         assert!(
             matches!(down, Err(TransportError::NoResponse(_))),
@@ -1271,12 +1328,25 @@ mod tests {
     fn construction_refuses_a_non_https_gateway() {
         struct Never;
         impl Transport for Never {
-            fn request(&self, _: &str, _: &str, _: &[(&str, &str)], _: Option<&str>) -> Result<HttpResponse, TransportError> {
+            fn request(
+                &self,
+                _: &str,
+                _: &str,
+                _: &[(&str, &str)],
+                _: Option<&str>,
+            ) -> Result<HttpResponse, TransportError> {
                 panic!("no request may be sent")
             }
         }
         let build = |url: &str| {
-            Client::with_transport(ClientOptions { gateway_url: url.into(), token: Some("t".into()), ..Default::default() }, Never)
+            Client::with_transport(
+                ClientOptions {
+                    gateway_url: url.into(),
+                    token: Some("t".into()),
+                    ..Default::default()
+                },
+                Never,
+            )
         };
         for bad in [
             "http://gw.example",
@@ -1306,26 +1376,58 @@ mod tests {
         ] {
             assert!(build(ok).is_ok(), "refused {ok:?}");
         }
-        assert_eq!(build("https://gw.example//").unwrap().opts.gateway_url, "https://gw.example");
+        assert_eq!(
+            build("https://gw.example//").unwrap().opts.gateway_url,
+            "https://gw.example"
+        );
     }
 
     #[test]
     fn late_approval_is_expired() {
         struct Slow;
         impl Transport for Slow {
-            fn request(&self, method: &str, _: &str, _: &[(&str, &str)], _: Option<&str>) -> Result<HttpResponse, TransportError> {
+            fn request(
+                &self,
+                method: &str,
+                _: &str,
+                _: &[(&str, &str)],
+                _: Option<&str>,
+            ) -> Result<HttpResponse, TransportError> {
                 if method == "POST" {
-                    return Ok(HttpResponse { status: 200, body: r#"{"nonce":"late","status":"PENDING"}"#.into() });
+                    return Ok(HttpResponse {
+                        status: 200,
+                        body: r#"{"nonce":"late","status":"PENDING"}"#.into(),
+                    });
                 }
                 std::thread::sleep(Duration::from_millis(30));
-                Ok(HttpResponse { status: 200, body: r#"{"status":"APPROVED"}"#.into() })
+                Ok(HttpResponse {
+                    status: 200,
+                    body: r#"{"status":"APPROVED"}"#.into(),
+                })
             }
         }
-        let mut client = Client::with_transport(ClientOptions { gateway_url: "https://gw.example".into(), token: Some("t".into()), ..Default::default() }, Slow).unwrap();
-        let result = client.require_approval("wire", &RequireApprovalOptions {
-            authorize: AuthorizeOptions { target: Some("prod".into()), ..Default::default() },
-            timeout: Duration::from_millis(10), interval: Duration::from_millis(1),
-        }).unwrap();
+        let mut client = Client::with_transport(
+            ClientOptions {
+                gateway_url: "https://gw.example".into(),
+                token: Some("t".into()),
+                ..Default::default()
+            },
+            Slow,
+        )
+        .unwrap();
+        let result = client
+            .require_approval(
+                "wire",
+                &RequireApprovalOptions {
+                    authorize: AuthorizeOptions {
+                        target: Some("prod".into()),
+                        ..Default::default()
+                    },
+                    timeout: Duration::from_millis(10),
+                    interval: Duration::from_millis(1),
+                },
+            )
+            .unwrap();
         assert_eq!(result.status, ApprovalStatus::Expired);
         assert_eq!(result.nonce.as_deref(), Some("late"));
     }
@@ -1333,20 +1435,57 @@ mod tests {
     #[test]
     fn issued_context_survives_poll_and_public_lookup_needs_no_credentials() {
         let transport = MockTransport::new()
-            .on("POST", "/authorize", vec![(200, r#"{"nonce":"ctx","status":"PENDING","agentContext":{"nbf":"issued"}}"#)])
-            .on("GET", "/authorize/ctx", vec![(200, r#"{"status":"APPROVED","agentContext":{"nbf":"wrong"}}"#)]);
-        let mut client = Client::with_transport(ClientOptions {
-            gateway_url: "https://gw.example".into(), token: Some("t".into()), ..Default::default()
-        }, transport).unwrap();
-        let result = client.require_approval("wire", &fast_opts(AuthorizeOptions {
-            target: Some("prod".into()), ..Default::default()
-        })).unwrap();
+            .on(
+                "POST",
+                "/authorize",
+                vec![(
+                    200,
+                    r#"{"nonce":"ctx","status":"PENDING","agentContext":{"nbf":"issued"}}"#,
+                )],
+            )
+            .on(
+                "GET",
+                "/authorize/ctx",
+                vec![(
+                    200,
+                    r#"{"status":"APPROVED","agentContext":{"nbf":"wrong"}}"#,
+                )],
+            );
+        let mut client = Client::with_transport(
+            ClientOptions {
+                gateway_url: "https://gw.example".into(),
+                token: Some("t".into()),
+                ..Default::default()
+            },
+            transport,
+        )
+        .unwrap();
+        let result = client
+            .require_approval(
+                "wire",
+                &fast_opts(AuthorizeOptions {
+                    target: Some("prod".into()),
+                    ..Default::default()
+                }),
+            )
+            .unwrap();
         assert_eq!(result.agent_context.unwrap()["nbf"], "issued");
-        let transport = MockTransport::new().on("GET", "/verify/hash", vec![(200,
-            r#"{"verified":true,"status":"SIGNED","documentHash":"hash"}"#)]);
-        let mut public = Client::with_transport(ClientOptions {
-            gateway_url: "https://gw.example".into(), ..Default::default()
-        }, transport).unwrap();
+        let transport = MockTransport::new().on(
+            "GET",
+            "/verify/hash",
+            vec![(
+                200,
+                r#"{"verified":true,"status":"SIGNED","documentHash":"hash"}"#,
+            )],
+        );
+        let mut public = Client::with_transport(
+            ClientOptions {
+                gateway_url: "https://gw.example".into(),
+                ..Default::default()
+            },
+            transport,
+        )
+        .unwrap();
         assert!(public.verify("hash").unwrap().verified);
         assert!(public.transport.seen_auth.borrow().is_empty());
     }
@@ -1373,7 +1512,8 @@ mod tests {
                 ..Default::default()
             },
             transport,
-        ).unwrap();
+        )
+        .unwrap();
         let res = client
             .require_approval(
                 "Wire $5,000 to Acme Corp",
@@ -1410,7 +1550,8 @@ mod tests {
                 ..Default::default()
             },
             transport,
-        ).unwrap();
+        )
+        .unwrap();
         let res = client
             .require_approval(
                 "delete prod",
@@ -1438,7 +1579,8 @@ mod tests {
                 ..Default::default()
             },
             transport,
-        ).unwrap();
+        )
+        .unwrap();
         assert_eq!(client.token().unwrap(), "exchanged");
         // Second call is served from cache (mock has a single-use route but cache avoids re-calling).
         assert_eq!(client.token().unwrap(), "exchanged");
@@ -1474,7 +1616,8 @@ mod tests {
                 ..Default::default()
             },
             transport,
-        ).unwrap();
+        )
+        .unwrap();
         let base = Instant::now();
         set_now(base);
         client.now = fake_now;
@@ -1527,7 +1670,8 @@ mod tests {
                 ..Default::default()
             },
             transport,
-        ).unwrap();
+        )
+        .unwrap();
         let res = client
             .authorize(
                 "wire",
@@ -1567,7 +1711,8 @@ mod tests {
                 ..Default::default()
             },
             transport,
-        ).unwrap();
+        )
+        .unwrap();
         let err = client
             .status("n_x")
             .expect_err("a 401 after the one retry must surface, not loop");
@@ -1595,7 +1740,8 @@ mod tests {
                 client_secret: Some("secret".into()),
             },
             transport,
-        ).unwrap();
+        )
+        .unwrap();
         let err = client
             .authorize(
                 "wire",
@@ -1622,7 +1768,8 @@ mod tests {
                 ..Default::default()
             },
             transport,
-        ).unwrap();
+        )
+        .unwrap();
         let out = client
             .consume(
                 "n_1",
@@ -1646,7 +1793,8 @@ mod tests {
                 ..Default::default()
             },
             MockTransport::new(),
-        ).unwrap();
+        )
+        .unwrap();
 
         let err = client
             .authorize(

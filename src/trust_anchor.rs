@@ -62,6 +62,8 @@ pub struct TrustAnchorFile {
     /// Passkey receipts cannot verify without these, so exports SHOULD carry them.
     pub webauthn: Option<WebAuthnExpectation>,
     pub exported_at: Option<String>,
+    /// Caller-trusted tenant scope. Older archives omit this field; new exports include it.
+    pub tenant_id: Option<String>,
 }
 
 fn fail<T>(detail: impl std::fmt::Display) -> Result<T, String> {
@@ -159,6 +161,11 @@ pub fn parse_trust_anchor_file(
         Some(Value::String(s)) => Some(s.clone()),
         Some(_) => return fail("exportedAt must be a string"),
     };
+    let tenant_id = match obj.get("tenantId") {
+        None => None,
+        Some(Value::String(s)) if !s.is_empty() => Some(s.clone()),
+        Some(_) => return fail("tenantId must be a non-empty string when present"),
+    };
 
     let entries = match obj.get("approvers").and_then(Value::as_array) {
         Some(a) if !a.is_empty() => a,
@@ -241,6 +248,7 @@ pub fn parse_trust_anchor_file(
         approvers,
         webauthn,
         exported_at,
+        tenant_id,
     })
 }
 
@@ -267,5 +275,42 @@ pub fn trust_anchor_approvers(
     ApproverTrustAnchor::DidsMultiKey {
         dids,
         resolve: Box::new(move |did| by_did.get(did).cloned().unwrap_or_default()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn anchor(tenant: Option<Value>) -> String {
+        let mut value = json!({
+            "v": 1,
+            "type": TRUST_ANCHOR_FILE_TYPE,
+            "epoch": 1,
+            "approvers": [{ "did": "did:intyga:key:abc", "publicKeys": [] }]
+        });
+        if let Some(tenant) = tenant {
+            value["tenantId"] = tenant;
+        }
+        value.to_string()
+    }
+
+    #[test]
+    fn optional_tenant_id_is_preserved_and_validated() {
+        let legacy = parse_trust_anchor_file(&anchor(None), TrustAnchorPurpose::Online).unwrap();
+        assert_eq!(legacy.tenant_id, None);
+        let bound = parse_trust_anchor_file(
+            &anchor(Some(json!("tenant-alpha"))),
+            TrustAnchorPurpose::Online,
+        )
+        .unwrap();
+        assert_eq!(bound.tenant_id.as_deref(), Some("tenant-alpha"));
+        assert!(
+            parse_trust_anchor_file(&anchor(Some(json!(""))), TrustAnchorPurpose::Online).is_err()
+        );
+        assert!(
+            parse_trust_anchor_file(&anchor(Some(json!(7))), TrustAnchorPurpose::Online).is_err()
+        );
     }
 }
