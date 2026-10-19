@@ -70,7 +70,8 @@ fn fail<T>(detail: impl std::fmt::Display) -> Result<T, String> {
     Err(format!("invalid trust-anchor file: {detail}"))
 }
 
-fn js(value: Option<&Value>) -> String {
+/// A member as JavaScript's `JSON.stringify` names it in a refusal (`undefined` when absent).
+pub(crate) fn js(value: Option<&Value>) -> String {
     match value {
         None => "undefined".into(),
         Some(v) => v.to_string(),

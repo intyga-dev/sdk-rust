@@ -9,6 +9,11 @@
 //! approver, single-use redemption and reconciliation — lives in [`offline`], [`trust_bundle`],
 //! [`trust_anchor`] and [`approval_policy`], re-exported at the crate root. The client's fallback is
 //! [`Client::require_approval_with_offline`]. Contract: docs/OFFLINE-APPROVAL-SDK.md.
+//!
+//! Execution evidence (DEWP §4.7) — the evidence source's statement builder and signer — lives in
+//! [`execution_evidence`]; the executing service reports with [`Client::report_dispatched`] and
+//! relays a source's statement with [`Client::submit_evidence`]. The relying party's evidence-source
+//! trust file loads into the verifier's policy through [`evidence_sources`].
 
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -17,6 +22,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 pub mod approval_policy;
+pub mod evidence_sources;
+pub mod execution_evidence;
+pub mod guard;
 pub mod offline;
 mod support;
 pub mod trust_anchor;
@@ -26,6 +34,19 @@ pub use approval_policy::{
     lost_approval_constraints, select_approval_rule, valid_approval_action_id,
     validate_exact_approval_policy, ApprovalPolicyConflict,
 };
+pub use evidence_sources::{
+    evidence_policy_from_file, parse_evidence_sources_file, EvidenceSource, EvidenceSourceKey,
+    EvidenceSourcesFile, EVIDENCE_SOURCES_FILE_TYPE,
+};
+pub use execution_evidence::{
+    build_execution_evidence, sign_execution_evidence, ExecutionEvidenceInput,
+};
+// The policy `evidence_policy_from_file` returns, nameable without a direct intyga-verify dependency
+// (as `ApproverTrustAnchor` is for the trust anchor, below).
+pub use guard::{
+    ApprovalGuard, ApprovalGuardError, ApprovalGuardOptions, DispatchErrorHandler, DispatchReportError,
+};
+pub use intyga_verify::execution::{ExecutionEvidencePolicy, TrustedSourceKey};
 pub use offline::{
     assemble_offline_receipt, clear_pending_approval, create_offline_challenge,
     decode_challenge_envelope, decode_signature_envelope, encode_signature_envelope, iso_timestamp,
@@ -136,6 +157,11 @@ pub struct ApprovalResult {
     /// as `expected.nonce` to the verifier and record it as redeemed for their own single-use check.
     #[serde(default)]
     pub nonce: Option<String>,
+    /// DEWP §4.7 execution evidence for a CONSUMED approval whose dispatch was reported:
+    /// `{status, dispatchedAt, evidenceDeadline, evidence[]}`. Confirmed/contradicted come only from
+    /// statements signed by a registered evidence source — what it observed, not physical proof.
+    #[serde(default)]
+    pub execution: Option<Value>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -529,6 +555,24 @@ impl<T: Transport> Client<T> {
         serde_json::from_str(&res).map_err(|e| format!("bad consume response: {}", e))
     }
 
+    /// DEWP §4.7: report that the consumed action was sent and how long evidence may take. Call after
+    /// `consume` succeeded. Idempotent for the same window; never affects the approval.
+    pub fn report_dispatched(&mut self, nonce: &str, evidence_within_seconds: u32) -> Result<Value, String> {
+        let path = format!("/authorize/{}/dispatched", urlencode(nonce));
+        let body = json!({ "evidenceWithinSeconds": evidence_within_seconds });
+        let res = self.do_json("POST", &path, Some(&body))?;
+        serde_json::from_str(&res).map_err(|e| format!("bad dispatch response: {}", e))
+    }
+
+    /// DEWP §4.7: relay a statement an evidence source signed. Accepted only from a source the tenant
+    /// registered; this service relays it and cannot author one.
+    pub fn submit_evidence(&mut self, nonce: &str, statement: &str, signature: &str) -> Result<Value, String> {
+        let path = format!("/authorize/{}/evidence", urlencode(nonce));
+        let body = json!({ "statement": statement, "signature": signature });
+        let res = self.do_json("POST", &path, Some(&body))?;
+        serde_json::from_str(&res).map_err(|e| format!("bad evidence response: {}", e))
+    }
+
     /// Poll a challenge's current state (non-blocking).
     pub fn status(&mut self, nonce: &str) -> Result<ApprovalResult, String> {
         self.status_inner(nonce).map_err(|e| e.to_string())
@@ -626,6 +670,7 @@ impl<T: Transport> Client<T> {
             receipt: None,
             nonce: Some(nonce.clone()),
             agent_context: auth_res.agent_context.clone(),
+            execution: None,
         };
         let mut consecutive_errors = 0u32;
         // The first error in the current streak that was NOT "could not ask" (a 4xx, an unreadable
@@ -685,6 +730,7 @@ impl<T: Transport> Client<T> {
                     signature_hash: None,
                     receipt: None,
                     nonce: Some(nonce),
+                    execution: None,
                 });
             }
             std::thread::sleep(interval.min(deadline.saturating_duration_since(Instant::now())));
@@ -860,6 +906,8 @@ fn offline_fallback(
             signature_hash: None,
             receipt: Some(approval.receipt),
             nonce: Some(approval.nonce),
+            // An offline approval was never consumed at the gateway, so it has no §4.7 record yet.
+            execution: None,
         }),
         Err(reason) => Err(format!(
             "{cause} — and the offline approval did not complete: {reason}"
@@ -1779,6 +1827,24 @@ mod tests {
             )
             .unwrap();
         assert!(out.ok);
+    }
+
+    #[test]
+    fn execution_evidence_routes() {
+        let transport = MockTransport::new()
+            .on("POST", "/authorize/n%201/dispatched", vec![(200, r#"{"ok":true,"auditSeq":"9"}"#)])
+            .on("POST", "/authorize/n%201/evidence", vec![(200, r#"{"ok":true,"counted":true}"#)]);
+        let mut client = Client::with_transport(
+            ClientOptions {
+                gateway_url: "https://gw.example".into(),
+                token: Some("t".into()),
+                ..Default::default()
+            },
+            transport,
+        )
+        .unwrap();
+        assert_eq!(client.report_dispatched("n 1", 600).unwrap()["auditSeq"], "9");
+        assert_eq!(client.submit_evidence("n 1", "{}", "c2ln").unwrap()["counted"], true);
     }
 
     // DIV §3 Invariant 5: an approval that names no target binds no execution environment, and the

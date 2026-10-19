@@ -504,7 +504,7 @@ fn signing_key_from_pem(pem: &str) -> Result<SigningKey, String> {
 }
 
 impl OfflineSigningKey {
-    fn signing_key(&self) -> Result<SigningKey, String> {
+    pub(crate) fn signing_key(&self) -> Result<SigningKey, String> {
         use p256::pkcs8::DecodePrivateKey;
         match self {
             OfflineSigningKey::P256(k) => Ok(k.clone()),

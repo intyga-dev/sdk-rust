@@ -93,6 +93,45 @@ if !c.ok {
 
 With `client_id`/`client_secret`, the client exchanges them for a bearer token and re-exchanges automatically shortly before the `expires_in` the gateway reports (and once more on a `401`), so a long-lived client or a long `require_approval` wait never outlives its token. A `token` you pass yourself is used as-is and never refreshed.
 
+## Guard a tool callback
+
+`ApprovalGuard` packages approval, local verification and successful single-use consumption into a
+blocking callable wrapper. Register the returned callback with your tool framework. The tool
+receives an owned snapshot of the approved JSON object and must use that value as its execution input.
+
+```rust
+use intyga_sdk::{ApprovalGuard, ApprovalGuardOptions, RequirementFloor};
+
+let mut options = ApprovalGuardOptions::new(
+    "prod-db-cluster-01", "db.restart", trusted_approver_anchor(),
+);
+options.requirement = Some(RequirementFloor { required_approvals: 1, ..Default::default() });
+options.expected_origin = std::env::var("INTYGA_WEBAUTHN_ORIGIN").ok();
+options.expected_rp_id = std::env::var("INTYGA_WEBAUTHN_RP_ID").ok();
+options.tenant_id = std::env::var("INTYGA_TENANT_ID").ok(); // Independently trusted workspace; never read from the receipt.
+options.report_dispatch = Some(600); // Optional DEWP evidence window; None disables reporting.
+options.on_dispatch_error = Some(Box::new(|failure| {
+    queue_dispatch_retry(&failure.nonce, 600); // Persist a retry of the report, not the tool.
+}));
+let mut guarded = ApprovalGuard::new(options)?.wrap(client, |args| {
+    restart_database(args) // Application callback: Result<Output, ToolError>.
+});
+let result = guarded(serde_json::json!({"cluster": "prod-db-1"}))?;
+```
+
+Supply `trusted_approver_anchor`, `queue_dispatch_retry` and `restart_database` from your application.
+Use DID trust for a quorum of distinct people. Pass `tenant_id` from your trust anchor or other
+independently trusted configuration; DIV v2 receipts are refused without it, and it is never
+inferred from the receipt. `ApprovalGuard::call(&mut client, &params, tool)` is
+also available when you retain the client. A refusal returns `ApprovalGuardError` before execution;
+the `Tool(E)` variant retains the callback's original error. Optional dispatch reporting runs after
+success, error, or a panic under `panic=unwind`. Reporting and diagnostic failures cannot replace the
+tool outcome. Reporting is best effort, not a durable outbox; process exit or `panic=abort` can prevent
+it. The report window is 10–86400 seconds; retry a failed report by nonce without rerunning the tool.
+
+This ordinary approval guard uses human or `SERVICE` credentials. It does not implement the
+`AI_AGENT` v1 runtime, session and budget gate; that integration remains in the TypeScript MCP adapter.
+
 ## Offline approval (DIV §5a)
 
 When the gateway cannot be reached, a relying party can still collect a real quorum approval out of
@@ -146,6 +185,85 @@ returns an empty anchor. `Ordinary` retains `None` as an intentional unrestricte
 
 The on-disk layout (`trust-bundle.jws`, `gateway-key.jwk.json`, `.redeemed/`, `.pending/`) is shared
 with the other INTYGA SDKs, so tools in different languages can use one directory.
+
+## Execution evidence (DEWP §4.7)
+
+After `consume`, the executing service reports that it sent the action and how long evidence may
+take — `client.report_dispatched(&nonce, 600)?` — and relays statements signed by **evidence
+sources**: parties independent of the service that observe the effect (a protection relay, a meter,
+a measured-boot attester). The service never signs a statement itself; it does not hold the source's
+key. On the source's side:
+
+```rust
+use intyga_sdk::{build_execution_evidence, sign_execution_evidence, ExecutionEvidenceInput, OfflineSigningKey};
+
+let statement = build_execution_evidence(&ExecutionEvidenceInput {
+    approval_payload: receipt.canonical_payload.clone(), // binds the statement to the approved bytes
+    nonce: nonce.clone(),
+    source: "did:example:relay-7".into(),
+    verdict: "confirmed".into(),                          // or "contradicted"; an undecided source does not sign
+    observation: observation,                             // serde_json::Map, domain-specific
+    sequence: next_sequence,                              // the source's own gapless per-log counter
+    sampled_at: Some(sampled_at),                         // when the measurement was taken; defaults to observed_at
+    observed_at: None,                                    // defaults to now
+})?;
+let signature = sign_execution_evidence(&statement, &OfflineSigningKey::Pem(source_key_pem))?;
+client.submit_evidence(&nonce, &statement, &signature)?;
+```
+
+`build_execution_evidence` returns the canonical bytes (RFC 8785) and refuses what a verifier would
+refuse — a `sequence` of 0, a `sampled_at` later than `observed_at`, a non-portable number. The
+`sequence` is what lets a verifier see a withheld statement (DEWP §4.7.2 rule 12): keep it durable,
+one counter per log, incremented by exactly one per statement. The signature is ES256 (P-256, IEEE
+P1363) over the statement bytes. `ApprovalResult.execution` carries the gateway's current view of a
+consumed approval's evidence; the offline verdict comes from `intyga_verify::bundle::verify_evidence_bundle_with_execution`
+under your own evidence-source trust, which reports what a trusted source observed, never physical truth.
+
+On the relying party's side, that trust is its own file — never the approver trust anchor, because
+an approver is not an independent observer of the action they approved. It is unsigned: adopting it
+into your configuration is the act of trust. It is the same file every INTYGA SDK loads:
+
+```json
+{
+  "type": "intyga-evidence-sources",
+  "v": 1,
+  "sources": [
+    {
+      "did": "did:example:relay-7",
+      "label": "Relay 7, substation North",
+      "publicKeys": [
+        "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE…",
+        { "key": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE…", "notBefore": "2026-10-01T00:00:00.000Z", "notAfter": "2026-10-05T18:00:00.000Z" }
+      ]
+    }
+  ]
+}
+```
+
+```rust
+use intyga_sdk::{evidence_policy_from_file, parse_evidence_sources_file};
+use intyga_verify::execution::ExecutionOptions;
+
+let file = parse_evidence_sources_file(&std::fs::read_to_string("evidence-sources.json")?)?;
+let execution = ExecutionOptions {
+    evidence_policy: Some(evidence_policy_from_file(&file)), // each did → its keys, in file order
+    require_execution_confirmed: true,
+    ..Default::default()
+};
+// intyga_verify::bundle::verify_evidence_bundle_with_execution(&bundle, &options, &execution)
+```
+
+A key is a bare base64 SPKI P-256 key, or `{ key, notBefore?, notAfter? }`: a bounded key
+establishes trust only when the record's anchored time lies inside the interval (both ends
+inclusive). Write the source's registration time from the console's Evidence Sources page as
+`notBefore`, and as `notAfter` the earliest witness time of the first checkpoint anchored after its
+revocation — not the revocation instant, which would refuse every statement anchored later — so a
+statement accepted before the revocation keeps its trust and one after does not.
+`parse_evidence_sources_file` refuses the whole file on the first problem — a wrong `type`,
+a `v` other than the number 1, an empty `sources` or `publicKeys`, a duplicate `did`, a key outside
+the standard base64 alphabet, a misspelt or extra member in a key object, a bound that is not a real
+`YYYY-MM-DDTHH:mm:ss.sssZ` instant, or `notBefore` later than `notAfter` — so a typo fails at load
+rather than silently trusting nothing. Other members of the file or of a source are ignored.
 
 ## Bring your own HTTP client
 

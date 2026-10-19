@@ -5,6 +5,32 @@ All notable changes to `intyga-sdk` (Rust) are documented here. The format follo
 
 ## [Unreleased]
 
+## [2.1.0]
+
+- `Client::report_dispatched` / `submit_evidence` (DEWP 1.1 §4.7) and `ApprovalResult.execution`
+  (a new field on a response struct).
+- **Evidence-source helpers (DEWP 1.1 §4.7, after the October 2026 pre-publication review):**
+  `build_execution_evidence(&ExecutionEvidenceInput)` builds the canonical nine-member statement —
+  `sequence` (the source's gapless per-log counter, required) and `sampled_at` (defaults to
+  `observed_at`, which defaults to now) included — over the SHA-256 of the approved payload, and
+  refuses what a verifier refuses; `sign_execution_evidence(statement, &OfflineSigningKey)` signs it
+  ES256 / IEEE P1363 for `submit_evidence`. Module `execution_evidence`, re-exported at the crate
+  root; the same capability as `buildExecutionEvidence` / `signExecutionEvidence` in `@intyga/sdk`.
+- **Evidence-source trust file (DEWP 1.1 §4.7.5):** `parse_evidence_sources_file(text)` loads the
+  relying party's `intyga-evidence-sources` file — kept apart from the approver trust anchor — and
+  `evidence_policy_from_file(&file)` turns it into the verifier's `ExecutionEvidencePolicy`, each
+  `did` mapped to its keys in file order, exactly as written (a bare key, or `{key, notBefore?,
+  notAfter?}`). The whole file is refused on the first problem, including a misspelt or extra member
+  in a key object and a bound that is not a real `YYYY-MM-DDTHH:mm:ss.sssZ` instant, so a loaded file
+  only ever yields `TrustedSourceKey::Key` or `Bounded`. Module `evidence_sources`, re-exported at
+  the crate root with `ExecutionEvidencePolicy` and `TrustedSourceKey`; passes every
+  `executionEvidence.trustFiles` case of the shared verifier-parity vectors, as
+  `parseEvidenceSourcesFile` / `evidencePolicyFromFile` in `@intyga/sdk` do.
+- `ApprovalGuard::wrap` / `call` for framework-neutral JSON tool callbacks: detached arguments,
+  caller-trusted receipt verification and checked single-use consumption before execution. Optional
+  DEWP dispatch reporting preserves the tool outcome; `ApprovalGuardError::Tool` retains tool errors.
+  `tenant_id` is the independently trusted tenant DIV v2 receipts require, as in the Python guard.
+
 ## [2.0.0]
 
 - Bind delegation verification to the independently expected requester; a workload cannot reuse
