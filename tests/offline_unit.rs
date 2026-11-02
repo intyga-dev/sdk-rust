@@ -4,6 +4,7 @@
 mod common;
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::path::Path;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -15,7 +16,7 @@ use intyga_sdk::{
     pending_approvals, save_trust_bundle, sign_challenge_envelope, use_offline_approval,
     ApprovalStatus, AuthorizeOptions, ChallengeOptions, Client, ClientOptions, FileRedemptionStore,
     HttpResponse, OfflineAction, OfflineApprovalOptions, OfflineSigningKey, RedemptionStore,
-    RequesterIdentity, RequireApprovalOptions, SignOptions, Transport, TransportError,
+    RequesterIdentity, RequireApprovalOptions, SignOptions, Transport, TransportError, TrustBundle,
     TrustBundleFiles,
 };
 use serde_json::{json, Value};
@@ -114,6 +115,7 @@ fn unsafe_nonces_never_become_paths() {
     let requester = RequesterIdentity {
         did: "did:intyga:service:oncall".into(),
         attestation: None,
+        credential_issuer_did: None,
     };
     let refused = create_offline_challenge(
         &bundle,
@@ -141,6 +143,43 @@ fn unsafe_nonces_never_become_paths() {
         "{}",
         generated.nonce
     );
+}
+
+#[test]
+fn four_eyes_challenges_bind_the_requesters_current_controllers() {
+    let mut bundle: TrustBundle = serde_json::from_value(v()["bundle"].clone()).unwrap();
+    for rule in &mut bundle.policy {
+        if rule.action_pattern == "db.restart" {
+            rule.requester_cannot_approve = true;
+        }
+    }
+    let requester = RequesterIdentity {
+        did: "did:example:requester".into(),
+        attestation: None,
+        credential_issuer_did: Some("did:example:issuer".into()),
+    };
+    let opts = ChallengeOptions {
+        as_of: Some(at(AS_OF)),
+        ..Default::default()
+    };
+    let err = create_offline_challenge(&bundle, &restart(), &requester, &opts).unwrap_err();
+    assert!(err.contains("has no approval rule matching"), "{err}");
+
+    bundle.requester_controllers = Some(HashMap::from([(
+        requester.did.clone(),
+        vec!["did:example:controller".into()],
+    )]));
+    let challenge = create_offline_challenge(&bundle, &restart(), &requester, &opts).unwrap();
+    let excluded = challenge
+        .requirement
+        .excluded_signer_dids
+        .expect("four-eyes exclusions must be signed");
+    for did in ["did:example:controller"] {
+        assert!(
+            excluded.iter().any(|candidate| candidate == did),
+            "{excluded:?}"
+        );
+    }
 }
 
 #[test]
@@ -297,6 +336,7 @@ fn approvers_sign_with_pem_or_der_keys() {
         &RequesterIdentity {
             did: "did:intyga:service:oncall".into(),
             attestation: None,
+            credential_issuer_did: None,
         },
         &ChallengeOptions {
             as_of: Some(at(AS_OF)),
@@ -786,6 +826,7 @@ fn delegation_receipt(nonce: &str) -> Value {
     let requester = RequesterIdentity {
         did: str_of(&v()["requesterDid"]).into(),
         attestation: None,
+        credential_issuer_did: None,
     };
     let requirement = ApprovalRequirement {
         required_approvals: 2,
@@ -793,6 +834,8 @@ fn delegation_receipt(nonce: &str) -> Value {
         allowed_aaguids: Vec::new(),
         requester_cannot_approve: false,
         signer_class: "human".into(),
+        excluded_signer_dids: None,
+        require_enrolled_device: None,
     };
     let payload = intyga_verify::canonical_delegation_payload_with_tenant(
         &action.target,
@@ -1115,4 +1158,43 @@ fn offline_approved_is_its_own_wire_status() {
         serde_json::to_value(ApprovalStatus::OfflineApproved).unwrap(),
         json!("OFFLINE_APPROVED")
     );
+}
+
+/// DIV §4.3.2: an offline challenge never carries `requireEnrolledDevice`. The reference refuses a
+/// present `true`, `null` or non-boolean as uncanonicalizable (its builder throws) and a present
+/// `false` as non-canonical (its builder omits it), and so must this port.
+#[test]
+fn challenge_envelope_refuses_enrolled_device_member() {
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use base64::Engine as _;
+    use intyga_sdk::{decode_challenge_envelope, CHALLENGE_ENVELOPE_PREFIX};
+    let valid = v()["challengeEnvelope"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "valid")
+        .expect("a valid challenge envelope vector");
+    let envelope = str_of(&valid["envelope"]);
+    assert!(decode_challenge_envelope(envelope).is_ok());
+    let body = envelope.strip_prefix(CHALLENGE_ENVELOPE_PREFIX).unwrap();
+    let payload: Value = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(body).unwrap()).unwrap();
+    for (value, want) in [
+        (json!(true), "carries values that cannot be canonicalized"),
+        (Value::Null, "carries values that cannot be canonicalized"),
+        (json!("yes"), "carries values that cannot be canonicalized"),
+        (json!(false), "is not canonical"),
+    ] {
+        let mut tampered = payload.clone();
+        tampered["requirement"]["requireEnrolledDevice"] = value.clone();
+        let canonical = intyga_verify::stable_stringify(&tampered).unwrap();
+        let tampered_envelope = format!(
+            "{CHALLENGE_ENVELOPE_PREFIX}{}",
+            URL_SAFE_NO_PAD.encode(canonical.as_bytes())
+        );
+        let reason = decode_challenge_envelope(&tampered_envelope).unwrap_err();
+        assert!(
+            reason.starts_with(&format!("challenge payload {want}")),
+            "{value}: {reason}"
+        );
+    }
 }

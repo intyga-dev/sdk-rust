@@ -328,3 +328,132 @@ fn unacknowledged_dispatch_is_reported_without_retrying_the_tool() {
     assert_eq!(calls, 1);
     assert_eq!(*diagnosed.borrow(), 1);
 }
+
+/// DIV §4.3.2: a receipt whose signed policy requires an enrolled approver device verifies only
+/// with the RP-owned `enrolled_device_keys`, which the guard passes to verification, and the guard
+/// floor may demand it.
+#[test]
+fn enrolled_device_receipt_needs_the_rp_owned_device_keys() {
+    use base64::engine::general_purpose::STANDARD;
+    use base64::Engine as _;
+    use intyga_sdk::{ApprovalRequirement, RequesterIdentity};
+    use p256::ecdsa::signature::Signer;
+    use p256::pkcs8::EncodePublicKey;
+
+    let device = p256::ecdsa::SigningKey::from_slice(&[7u8; 32]).unwrap();
+    let device_spki = STANDARD.encode(
+        p256::PublicKey::from(device.verifying_key())
+            .to_public_key_der()
+            .unwrap()
+            .as_bytes(),
+    );
+    let (target, action, nonce) = ("prod-payments", "payments.wire", "guard-enrolled-device");
+    let params = json!({ "amount": 4200, "currency": "USD" });
+    let requester = RequesterIdentity {
+        did: "did:intyga:service:payments".into(),
+        attestation: None,
+        credential_issuer_did: None,
+    };
+    let requirement = ApprovalRequirement {
+        required_approvals: 1,
+        require_hardware_key: false,
+        allowed_aaguids: vec![],
+        requester_cannot_approve: false,
+        signer_class: "human".into(),
+        excluded_signer_dids: None,
+        require_enrolled_device: Some(true),
+    };
+    let payload = intyga_verify::canonical_intent_payload(
+        target,
+        action,
+        "Wire 4200 USD",
+        &params,
+        &requester,
+        &requirement,
+        nonce,
+        "2999-01-01T00:00:00.000Z",
+    )
+    .unwrap();
+    assert!(payload.contains(r#""requireEnrolledDevice":true"#));
+    let signature: p256::ecdsa::Signature = device.sign(payload.as_bytes());
+    let receipt = json!({
+        "canonicalPayload": payload,
+        "target": target,
+        "actionType": action,
+        "actionDescription": "Wire 4200 USD",
+        "params": params,
+        "requester": { "did": requester.did, "attestation": null },
+        "signerDid": "did:intyga:alice",
+        "signerPublicKey": device_spki,
+        "signature": STANDARD.encode(signature.to_der().as_bytes()),
+        "sigAlg": "ES256",
+        "verificationCode": intyga_sdk::verification_code(&payload),
+    });
+    let run = |keys: Option<Vec<String>>, floor: Option<RequirementFloor>| {
+        let gateway = Rc::new(RefCell::new(Gateway {
+            receipt: receipt.clone(),
+            nonce: nonce.into(),
+            status: "APPROVED".into(),
+            consume_ok: true,
+            dispatch_ok: true,
+            fail_path: String::new(),
+            events: vec![],
+            bodies: vec![],
+        }));
+        let mut client = Client::with_transport(
+            ClientOptions {
+                gateway_url: "https://gateway.example".into(),
+                token: Some("test-token".into()),
+                ..ClientOptions::default()
+            },
+            Mock(gateway.clone()),
+        )
+        .unwrap();
+        let mut options = ApprovalGuardOptions::new(
+            target,
+            action,
+            ApproverTrustAnchor::PublicKeys(vec![device_spki.clone()]),
+        );
+        options.timeout = Duration::from_secs(1);
+        options.interval = Duration::from_millis(1);
+        options.enrolled_device_keys = keys;
+        options.requirement = floor;
+        let result = ApprovalGuard::new(options)
+            .unwrap()
+            .call(&mut client, &params, |_| Ok::<_, String>("sent"));
+        let ran = gateway.borrow().events.contains(&"consume");
+        (result, ran)
+    };
+
+    let (refused, consumed) = run(None, None);
+    match refused {
+        Err(ApprovalGuardError::Unverified(reason)) => assert_eq!(
+            reason,
+            "the signed policy requires an enrolled approver device; supply expected.enrolled_device_keys from your own enrollment records (DIV §4.3.2)"
+        ),
+        other => panic!("expected an unverified refusal, got {other:?}"),
+    }
+    assert!(!consumed, "a refused approval must never be consumed");
+
+    let floor = RequirementFloor {
+        required_approvals: 1,
+        require_enrolled_device: true,
+        ..RequirementFloor::default()
+    };
+    let (accepted, consumed) = run(Some(vec![device_spki.clone()]), Some(floor));
+    assert_eq!(accepted.unwrap(), "sent");
+    assert!(consumed);
+
+    let mut invalid = ApprovalGuardOptions::new(
+        target,
+        action,
+        ApproverTrustAnchor::PublicKeys(vec![device_spki.clone()]),
+    );
+    invalid.enrolled_device_keys = Some(vec![String::new()]);
+    assert_eq!(
+        ApprovalGuard::new(invalid).err().as_deref(),
+        Some(
+            "intyga: approval guard enrolled_device_keys must be an array of non-empty base64 keys"
+        )
+    );
+}

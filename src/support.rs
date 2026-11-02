@@ -484,3 +484,62 @@ mod tests {
         }
     }
 }
+
+/// JavaScript's `Number.prototype.toFixed(1)` for a finite, non-negative value: the exact decimal
+/// value of the double, rounded half UP (Rust's `{:.1}` rounds an exact tie to even instead).
+pub(crate) fn js_to_fixed_1(value: f64) -> String {
+    if !value.is_finite() || value < 0.0 {
+        return format!("{value:.1}");
+    }
+    // A double's binary fraction has a finite decimal expansion; 1100 digits cover every one.
+    let exact = format!("{value:.1100}");
+    let (int_part, frac) = exact.split_once('.').unwrap_or((&exact, ""));
+    let tenth = frac.as_bytes().first().map_or(0, |d| d - b'0');
+    let round_up = frac.as_bytes().get(1).is_some_and(|d| *d >= b'5');
+    let mut int: u128 = int_part.parse().unwrap_or(0);
+    let mut tenth = u128::from(tenth);
+    if round_up {
+        tenth += 1;
+        if tenth == 10 {
+            tenth = 0;
+            int += 1;
+        }
+    }
+    format!("{int}.{tenth}")
+}
+
+/// JavaScript's `String(value)` for a parsed JSON value, as the reference interpolates one into a
+/// message (`${x}`): arrays join their elements with commas (null → empty), objects print
+/// `[object Object]`.
+pub(crate) fn js_string_of(value: &serde_json::Value) -> String {
+    use serde_json::Value;
+    match value {
+        Value::Null => "null".into(),
+        Value::Bool(b) => b.to_string(),
+        Value::Number(n) => js_number_string(n),
+        Value::String(s) => s.clone(),
+        Value::Array(items) => items
+            .iter()
+            .map(|item| match item {
+                Value::Null => String::new(),
+                other => js_string_of(other),
+            })
+            .collect::<Vec<_>>()
+            .join(","),
+        Value::Object(_) => "[object Object]".into(),
+    }
+}
+
+fn js_number_string(n: &serde_json::Number) -> String {
+    if let Some(i) = n.as_i64() {
+        return i.to_string();
+    }
+    if let Some(u) = n.as_u64() {
+        return u.to_string();
+    }
+    match n.as_f64() {
+        Some(f) if f.fract() == 0.0 && f.abs() < 1e21 => format!("{f:.0}"),
+        Some(f) => f.to_string(),
+        None => n.to_string(),
+    }
+}

@@ -11,12 +11,13 @@ use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine as _;
 use common::*;
 use intyga_sdk::{
-    approver_anchor, create_offline_challenge, decode_challenge_envelope,
-    decode_signature_envelope, encode_signature_envelope, parse_trust_anchor_file, requirement_for,
-    sign_challenge_envelope, trust_anchor_approvers, use_offline_approval, verify_trust_bundle,
-    ApprovalWitness, ApproverTrustAnchor, BundleAnchorPurpose, ChallengeOptions, OfflineAction,
-    OfflineApprovalOptions, OfflineSigningKey, RequesterIdentity, SignOptions, TrustAnchorPurpose,
-    TrustBundle, VerifiedDelegation,
+    approver_anchor_excluding, create_offline_challenge, decode_challenge_envelope,
+    decode_signature_envelope, encode_signature_envelope, parse_trust_anchor_file,
+    requirement_for_optional_requester, sign_challenge_envelope, trust_anchor_approvers,
+    trust_anchor_enrolled_device_keys, try_approver_anchor_excluding, use_offline_approval,
+    verify_trust_bundle, ApprovalWitness, ApproverTrustAnchor, BundleAnchorPurpose,
+    ChallengeOptions, OfflineAction, OfflineApprovalOptions, OfflineSigningKey, RequesterIdentity,
+    SignOptions, TrustAnchorPurpose, TrustBundle, VerifiedDelegation,
 };
 use p256::ecdsa::signature::Verifier;
 use p256::pkcs8::DecodePublicKey;
@@ -37,6 +38,62 @@ fn name(c: &Value) -> &str {
 
 fn ok(c: &Value) -> bool {
     c["ok"].as_bool().expect("case.ok")
+}
+
+/// The vectors' reasons name TypeScript APIs; rewrite them to this port's own names
+/// (packages/mcp-schemas/vectors/api-name-hints.json): every token, longest first, becomes a
+/// placeholder, then every placeholder becomes the Rust spelling — one pass, never rescanned.
+fn localized(text: &str) -> String {
+    let hints: Value = serde_json::from_str(include_str!(
+        "../vectors/api-name-hints.json"
+    ))
+    .unwrap();
+    let tokens: Vec<&str> = hints["tokens"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t.as_str().unwrap())
+        .collect();
+    let map = hints["rust"].as_object().unwrap();
+    let mut keys: Vec<&str> = map.keys().map(String::as_str).collect();
+    let mut want = tokens.clone();
+    keys.sort_unstable();
+    want.sort_unstable();
+    assert_eq!(
+        keys, want,
+        "the Rust api-name map must name exactly the shared tokens"
+    );
+    let mut order = tokens.clone();
+    order.sort_by(|a, b| b.len().cmp(&a.len()));
+    let mut out = text.to_string();
+    for (i, token) in order.iter().enumerate() {
+        out = out.replace(token, &format!("\u{0}{i}\u{0}"));
+    }
+    for (i, token) in order.iter().enumerate() {
+        out = out.replace(&format!("\u{0}{i}\u{0}"), map[*token].as_str().unwrap());
+    }
+    out
+}
+
+/// Every refusal carries the reference reason: exact `reason`, or `reasonPrefix` where the text
+/// embeds a library message (docs/OFFLINE-APPROVAL-SDK.md, "Running the vectors").
+fn assert_reason(c: &Value, got: Option<&str>) {
+    if let Some(want) = c.get("reason").and_then(Value::as_str) {
+        assert_eq!(got, Some(localized(want).as_str()), "{}: reason", name(c));
+    } else if let Some(prefix) = c.get("reasonPrefix").and_then(Value::as_str) {
+        let prefix = localized(prefix);
+        let prefix = prefix.as_str();
+        assert!(
+            got.is_some_and(|g| g.starts_with(prefix)),
+            "{}: reason {got:?} lacks prefix {prefix:?}",
+            name(c)
+        );
+    } else {
+        panic!(
+            "{}: a refusal vector must carry reason or reasonPrefix",
+            name(c)
+        );
+    }
 }
 
 /// `{dids, keys: {did: resolveKey(did) ?? null}}` for every DID in `probe`.
@@ -80,28 +137,46 @@ fn trust_bundle() {
         let jwk = c.get("gatewayJwk").unwrap_or(&v()["gatewayJwk"]);
         let r = verify_trust_bundle(str_of(&c["jws"]), jwk, Some(at(str_of(&c["asOf"]))));
         assert_eq!(r.is_ok(), ok(c), "{}: {:?}", name(c), r.as_ref().err());
-        if let Ok(b) = r {
-            assert_eq!(
+        match r {
+            Ok(b) => assert_eq!(
                 serde_json::to_value(&b).unwrap(),
                 c["bundle"],
                 "{}",
                 name(c)
-            );
+            ),
+            Err(reason) => assert_reason(c, Some(&reason)),
         }
     }
 }
 
 #[test]
 fn bundle_anchor() {
-    let b = bundle();
     for c in cases("bundleAnchor") {
+        let mut b = bundle();
+        if !c["approvers"].is_null() {
+            b.approvers = serde_json::from_value(c["approvers"].clone()).unwrap();
+        }
+        if !c["controllerKeys"].is_null() {
+            b.controller_keys = Some(serde_json::from_value(c["controllerKeys"].clone()).unwrap());
+        }
+        let excluded: Vec<String> = if c["excludedDids"].is_null() {
+            Vec::new()
+        } else {
+            serde_json::from_value(c["excludedDids"].clone()).unwrap()
+        };
         let limit: Option<Vec<String>> = serde_json::from_value(c["limitToDids"].clone()).unwrap();
         let purpose = match str_of(&c["purpose"]) {
             "ordinary" => BundleAnchorPurpose::Ordinary,
             "offline-intent" => BundleAnchorPurpose::OfflineIntent,
             other => panic!("unknown purpose {other}"),
         };
-        let anchor = approver_anchor(&b, limit.as_deref(), purpose);
+        let checked = try_approver_anchor_excluding(&b, limit.as_deref(), purpose, &excluded);
+        assert_eq!(checked.is_ok(), ok(c), "{}", name(c));
+        if let Err(reason) = &checked {
+            assert_reason(c, Some(reason));
+        }
+        // The legacy form must fail CLOSED with an empty anchor wherever the checked form refuses.
+        let anchor = approver_anchor_excluding(&b, limit.as_deref(), purpose, &excluded);
         let probe: Vec<String> = c["expect"]["keys"]
             .as_object()
             .map(|keys| keys.keys().cloned().collect())
@@ -130,12 +205,26 @@ fn bundle_anchor() {
 fn requirement_for_section() {
     for c in cases("requirementFor") {
         let mut raw = v()["bundle"].clone();
+        // `bundleVersion` overrides `v` (DIV §5a.4: version 2 carries requireEnrolledDevice).
+        if let Some(version) = c.get("bundleVersion") {
+            raw["v"] = version.clone();
+        }
         raw["policy"] = c["policy"].clone();
         raw["unmatchedActionPolicy"] = c["unmatchedActionPolicy"].clone();
+        if !c["requesterControllers"].is_null() {
+            raw["requesterControllers"] = c["requesterControllers"].clone();
+        }
         // A bundle the type system cannot hold is one requirement_for could never select from.
         let got = serde_json::from_value::<TrustBundle>(raw)
             .ok()
-            .and_then(|b| requirement_for(&b, str_of(&c["actionType"]), str_of(&c["display"])))
+            .and_then(|b| {
+                requirement_for_optional_requester(
+                    &b,
+                    str_of(&c["actionType"]),
+                    str_of(&c["display"]),
+                    c["requesterDid"].as_str(),
+                )
+            })
             .map(|r| serde_json::to_value(r).unwrap())
             .unwrap_or(Value::Null);
         assert_eq!(got, c["expect"], "{}", name(c));
@@ -165,11 +254,17 @@ fn trust_anchor_file() {
             if let Some(tenant_id) = &parsed.tenant_id {
                 got["tenantId"] = json!(tenant_id);
             }
+            // Present only when the file names some, as the reference harness spreads it.
+            let enrolled_device_keys = trust_anchor_enrolled_device_keys(&parsed);
+            if !enrolled_device_keys.is_empty() {
+                got["enrolledDeviceKeys"] = json!(enrolled_device_keys);
+            }
             got
         });
         assert_eq!(got.is_ok(), ok(c), "{}: {:?}", name(c), got.as_ref().err());
-        if let Ok(got) = got {
-            assert_eq!(got, c["expect"], "{}", name(c));
+        match got {
+            Ok(got) => assert_eq!(got, c["expect"], "{}", name(c)),
+            Err(reason) => assert_reason(c, Some(&reason)),
         }
     }
 }
@@ -182,6 +277,17 @@ fn create_challenge() {
         let mut case_bundle = b.clone();
         if let Some(tenant) = input.get("bundleTenantId") {
             case_bundle.tenant_id = tenant.as_str().map(str::to_owned);
+        }
+        if let Some(controllers) = input.get("bundleRequesterControllers") {
+            case_bundle.requester_controllers =
+                serde_json::from_value(controllers.clone()).unwrap();
+        }
+        // `bundleVersion` / `bundlePolicy` override the shared bundle's `v` and `policy`.
+        if let Some(version) = input.get("bundleVersion") {
+            case_bundle.v = version.as_i64().expect("bundleVersion is an integer");
+        }
+        if let Some(policy) = input.get("bundlePolicy") {
+            case_bundle.policy = serde_json::from_value(policy.clone()).unwrap();
         }
         let action = OfflineAction {
             target: str_of(&input["target"]).into(),
@@ -216,27 +322,49 @@ fn create_challenge() {
                         "{}: unexpected windowMinutes {w}",
                         name(c)
                     );
-                    Err(format!(
-                        "windowMinutes must be a whole number of minutes, got {w}"
-                    ))
+                    // The reference's own refusal for a non-integral window.
+                    Err("windowMinutes must be a whole number of minutes".to_string())
                 }
             },
         };
-        let r = window_minutes.and_then(|window_minutes| {
-            create_offline_challenge(
+        let as_of = Some(at(str_of(&input["asOf"])));
+        let r = match window_minutes {
+            Ok(window_minutes) => create_offline_challenge(
                 &case_bundle,
                 &action,
                 &requester,
                 &ChallengeOptions {
                     window_minutes,
-                    as_of: Some(at(str_of(&input["asOf"]))),
+                    as_of,
                     nonce: input.get("nonce").map(|n| str_of(n).to_string()),
                     delegation,
                 },
+            ),
+            // The reference checks the window after the tenant, target, rule and hardware checks and
+            // before the nonce and delegation. Emulate that position: the same call with a valid
+            // window, a safe nonce and no delegation reports any earlier refusal; otherwise the
+            // fractional window is the first fault.
+            Err(window_reason) => create_offline_challenge(
+                &case_bundle,
+                &action,
+                &requester,
+                &ChallengeOptions {
+                    window_minutes: None,
+                    as_of,
+                    nonce: Some("off_window-probe".into()),
+                    delegation: None,
+                },
             )
-        });
+            .and(Err(window_reason)),
+        };
         assert_eq!(r.is_ok(), ok(c), "{}: {:?}", name(c), r.as_ref().err());
-        let Ok(challenge) = r else { continue };
+        let challenge = match r {
+            Ok(challenge) => challenge,
+            Err(reason) => {
+                assert_reason(c, Some(&reason));
+                continue;
+            }
+        };
         let got = serde_json::to_value(&challenge).unwrap();
         for (field, want) in c["expect"].as_object().unwrap() {
             assert_eq!(&got[field], want, "{}.{field}", name(c));
@@ -249,13 +377,14 @@ fn challenge_envelope() {
     for c in cases("challengeEnvelope") {
         let r = decode_challenge_envelope(str_of(&c["envelope"]));
         assert_eq!(r.is_ok(), ok(c), "{}: {:?}", name(c), r.as_ref().err());
-        if let Ok(decoded) = r {
-            assert_eq!(
+        match r {
+            Ok(decoded) => assert_eq!(
                 serde_json::to_value(&decoded).unwrap(),
                 c["expect"],
                 "{}",
                 name(c)
-            );
+            ),
+            Err(reason) => assert_reason(c, Some(&reason)),
         }
     }
 }
@@ -278,8 +407,9 @@ fn signature_envelope() {
     for c in v()["signatureEnvelope"]["decode"].as_array().unwrap() {
         let r = decode_signature_envelope(str_of(&c["envelope"]));
         assert_eq!(r.is_ok(), ok(c), "{}: {:?}", name(c), r.as_ref().err());
-        if let Ok(w) = r {
-            assert_eq!(witness_view(&w), c["witness"], "{}", name(c));
+        match r {
+            Ok(w) => assert_eq!(witness_view(&w), c["witness"], "{}", name(c)),
+            Err(reason) => assert_reason(c, Some(&reason)),
         }
     }
     let missing_identity = ApprovalWitness {
@@ -312,7 +442,13 @@ fn sign_challenge() {
             },
         );
         assert_eq!(r.is_ok(), ok(c), "{}: {:?}", name(c), r.as_ref().err());
-        let Ok(signed) = r else { continue };
+        let signed = match r {
+            Ok(signed) => signed,
+            Err(reason) => {
+                assert_reason(c, Some(&reason));
+                continue;
+            }
+        };
         let w = decode_signature_envelope(&signed.envelope).unwrap();
         let expect = &c["expect"];
         assert_eq!(
@@ -376,7 +512,7 @@ fn legacy_offline_challenge_can_be_decoded_but_not_newly_signed() {
         },
     )
     .unwrap_err();
-    assert!(err.contains("legacy v1 offline challenges"), "{err}");
+    assert!(err.contains("legacy DIV v1 challenges"), "{err}");
 }
 
 #[test]
@@ -462,7 +598,13 @@ fn offline_approval() {
                 0
             );
         }
-        let Ok(approval) = r else { continue };
+        let approval = match r {
+            Ok(approval) => approval,
+            Err(reason) => {
+                assert_reason(c, Some(&reason));
+                continue;
+            }
+        };
         assert!(collected.get());
         let mut signers = approval.signers.clone();
         signers.sort();

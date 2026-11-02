@@ -64,6 +64,12 @@ pub struct TrustAnchorFile {
     pub exported_at: Option<String>,
     /// Caller-trusted tenant scope. Older archives omit this field; new exports include it.
     pub tenant_id: Option<String>,
+    /// Online anchors only. The approver keys that are ENROLLED APPROVER DEVICE keys (DIV §4.3.2):
+    /// pass them as `Expected::enrolled_device_keys` (see [`trust_anchor_enrolled_device_keys`]) so
+    /// a receipt whose signed policy requires an enrolled device verifies. Every entry is also pinned
+    /// under some approver's `public_keys` — the list narrows which trusted keys count, it never adds
+    /// trust. `None` when the file carries no such member.
+    pub enrolled_device_keys: Option<Vec<String>>,
 }
 
 fn fail<T>(detail: impl std::fmt::Display) -> Result<T, String> {
@@ -152,6 +158,11 @@ pub fn parse_trust_anchor_file(
     let Some(epoch) = epoch else {
         return fail("epoch must be a non-negative integer");
     };
+    let tenant_id = match obj.get("tenantId") {
+        None => None,
+        Some(Value::String(s)) if !s.is_empty() => Some(s.clone()),
+        Some(_) => return fail("tenantId must be a non-empty string when present"),
+    };
     let label = match obj.get("label") {
         None => None,
         Some(Value::String(s)) => Some(s.clone()),
@@ -161,11 +172,6 @@ pub fn parse_trust_anchor_file(
         None => None,
         Some(Value::String(s)) => Some(s.clone()),
         Some(_) => return fail("exportedAt must be a string"),
-    };
-    let tenant_id = match obj.get("tenantId") {
-        None => None,
-        Some(Value::String(s)) if !s.is_empty() => Some(s.clone()),
-        Some(_) => return fail("tenantId must be a non-empty string when present"),
     };
 
     let entries = match obj.get("approvers").and_then(Value::as_array) {
@@ -226,6 +232,32 @@ pub fn parse_trust_anchor_file(
         });
     }
 
+    let enrolled_device_keys = match obj.get("enrolledDeviceKeys") {
+        None => None,
+        Some(_) if file_purpose != TrustAnchorPurpose::Online => {
+            return fail("enrolledDeviceKeys is only meaningful in an online anchor — offline approvals cannot use an enrolled device")
+        }
+        Some(Value::Array(entries)) => {
+            let mut keys = Vec::with_capacity(entries.len());
+            for entry in entries {
+                let Some(key) = entry.as_str().filter(|key| is_base64(key)) else {
+                    return fail("enrolledDeviceKeys must be an array of base64 SPKI keys");
+                };
+                // Exact string membership, as the reference's `Set` of pinned keys.
+                if !approvers.iter().any(|a| a.public_keys.iter().any(|k| k == key)) {
+                    // `key.slice(0, 16)`: a base64 key is ASCII, so 16 chars are 16 UTF-16 units.
+                    let shown: String = key.chars().take(16).collect();
+                    return fail(format!(
+                        "enrolledDeviceKeys entry {shown}… is not pinned under any approver — list it in that approver's publicKeys"
+                    ));
+                }
+                keys.push(key.to_string());
+            }
+            Some(keys)
+        }
+        Some(_) => return fail("enrolledDeviceKeys must be an array of base64 SPKI keys"),
+    };
+
     let webauthn = match obj.get("webauthn") {
         None => None,
         Some(Value::Object(w)) => {
@@ -250,7 +282,13 @@ pub fn parse_trust_anchor_file(
         webauthn,
         exported_at,
         tenant_id,
+        enrolled_device_keys,
     })
+}
+
+/// The file's enrolled approver device keys, for `Expected::enrolled_device_keys` (empty when none).
+pub fn trust_anchor_enrolled_device_keys(file: &TrustAnchorFile) -> Vec<String> {
+    file.enrolled_device_keys.clone().unwrap_or_default()
 }
 
 /// Build the verifier's trust anchor from a parsed file: DID mode, one identity per approver however

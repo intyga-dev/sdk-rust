@@ -3,7 +3,72 @@
 All notable changes to `intyga-sdk` (Rust) are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow [SemVer](https://semver.org/).
 
-## [Unreleased]
+## [2.3.0]
+
+- DIV §4.3.2 "Enrolled approver devices" on the offline-approval surface (targets DIV 1.3.0), pinned
+  by the `bundle-v2-enrolled-device-*` and `enrolled-device-*` cases of
+  `offline-approval-vectors.json`:
+  - Trust bundles: `v` is 1, or 2 only when some policy entry carries `requireEnrolledDevice: true`
+    (otherwise "unsupported trust bundle type or version"); an entry may carry the member only in a
+    version 2 bundle and only as `true` ("trust bundle carries invalid or incomplete policy").
+    `BundlePolicy` gains `require_enrolled_device: Option<bool>` and `requires_enrolled_device()`.
+  - `requirement_for*` accepts version 1 and 2 bundles and carries `require_enrolled_device:
+    Some(true)` into the resolved requirement; `create_offline_challenge` then refuses, after the
+    hardware refusal: "\"<actionType>\" requires an enrolled approver device, which cannot sign
+    offline — this action cannot be approved out of band (DIV §5a.3)". The requirement floor built
+    from a bundle rule carries it, and a delegation is always weaker than an ordinary rule that sets it.
+  - Approval-rule selection treats `requireEnrolledDevice` like `requireHardwareKey` when a rule
+    would drop a baseline constraint, and includes it (absent is false) in the auto-approval equality.
+  - `decode_challenge_envelope` refuses a challenge whose requirement carries `requireEnrolledDevice`
+    (true, `null` or non-boolean: "cannot be canonicalized"; `false`: "not canonical"), as the
+    reference does.
+  - Trust-anchor files: optional `enrolledDeviceKeys` (online anchors only; every entry base64 and
+    pinned under some approver's `publicKeys`), exposed as `TrustAnchorFile::enrolled_device_keys`
+    and the new `trust_anchor_enrolled_device_keys` for `Expected::enrolled_device_keys`.
+- Re-exported `Expected` gains `enrolled_device_keys` and `RequirementFloor` gains
+  `require_enrolled_device` (see intyga-verify's changelog). Depends on `intyga-verify` 2.3.0.
+- `ApprovalGuardOptions` gains the optional, RP-owned `enrolled_device_keys` (e.g. from
+  `trust_anchor_enrolled_device_keys`), passed to verification as `Expected::enrolled_device_keys`; an
+  empty entry is refused at construction ("intyga: approval guard enrolled_device_keys must be an
+  array of non-empty base64 keys"). The guard floor may set `require_enrolled_device`. Without the
+  keys, a receipt whose signed policy requires an enrolled device is refused before consumption.
+
+## [2.2.0]
+
+- `decode_challenge_envelope` refuses a requirement without DIV §4.3.2 types (`requiredApprovals` not
+  a safe integer ≥ 1, non-boolean flags, non-string AAGUIDs or signer class) with "challenge payload
+  requirement is not a valid approval requirement — refusing to sign it".
+- Parity with the TypeScript reference on the offline-approval surface (pinned by
+  `offline-approval-vectors.json`, which now asserts every refusal reason):
+  - New `try_approver_anchor` / `try_approver_anchor_excluding` return
+    `Result<ApproverTrustAnchor, String>` and refuse with the reference's text —
+    `OFFLINE_INTENT_ANCHOR_UNRESTRICTED` ("offline-intent anchors require an explicit eligible DID
+    restriction", checked first) and `MALFORMED_CONTROLLER_KEY_FACTS` ("Malformed controller key
+    facts"). `approver_anchor` / `approver_anchor_excluding` are unchanged thin wrappers that fail
+    closed with an empty anchor; `use_offline_approval` and delegation lookup use the checked forms.
+  - `requirement_for` (no requester) now returns `None` for a rule with `requesterCannotApprove`:
+    without the requester's signed controllers that requirement is non-conformant (DIV §5a.4). Use
+    `requirement_for_requester`, or the new `requirement_for_optional_requester`.
+  - `verify_trust_bundle` checks in the reference's order with its reasons: strict base64url JWS
+    parts, JSON-array header/payload refused, `alg` printed as JavaScript does, "pinned gateway key
+    must be an RSA JWK", tenant reason, offline-key split / `controllerKeys` /
+    `requesterControllers` before policy, and the age printed with `toFixed(1)` rounding.
+  - `create_offline_challenge`: reference reasons for a missing tenant, any unresolvable rule
+    (including a missing controller entry), and a delegation from another tenant (now checked after
+    its quorum); a malformed `credentialIssuerDid` is refused at the reference's position.
+  - `decode_challenge_envelope` refuses an unsupported `v`, a v2 payload without `tenantId` and a v1
+    payload with one, as shape errors; `sign_challenge_envelope` refuses a legacy v1 challenge
+    before reading its expiry, with the reference's reason and key-error prefix.
+  - `use_offline_approval` returns a signature-collection error unchanged.
+
+- `OfflineApprovalOptions` carries no credential-issuer option: offline exclusions come from the
+  bundle's `requesterControllers` (DIV §5a.4). Trust bundles refuse `requesterControllers: null` /
+  `controllerKeys: null`, accept repeated DIDs in policy exclusion sets, and `requirement_for`
+  returns policy exclusions sorted and deduplicated.
+- Offline four-eyes approvals bind the requester's signed controller snapshot and optional
+  credential issuer into verification; exclusion-set floors prevent downgraded receipts.
+  `approver_anchor` resolves every bundle approver; the new `approver_anchor_excluding` also merges
+  signed `controllerKeys` facts for excluded DIDs. Malformed `controllerKeys` are refused.
 
 ## [2.1.0]
 

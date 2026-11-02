@@ -32,6 +32,11 @@ pub struct ApprovalGuardOptions {
     /// response or the receipt. `None` keeps v1-only verification, which refuses every v2 receipt
     /// the hosted gateway issues.
     pub tenant_id: Option<String>,
+    /// RP-owned enrolled approver device keys (DIV §4.3.2), e.g. a trust-anchor file's
+    /// `enrolledDeviceKeys` via `trust_anchor_enrolled_device_keys`. Required for a receipt whose
+    /// signed policy demands an enrolled device; passed to verification as
+    /// `Expected::enrolled_device_keys`. Every entry must be a non-empty base64 key.
+    pub enrolled_device_keys: Option<Vec<String>>,
     pub timeout: Duration,
     pub interval: Duration,
     /// Evidence window in seconds (10..=86400). None disables post-execution reporting.
@@ -55,6 +60,7 @@ impl ApprovalGuardOptions {
             expected_origin: None,
             expected_rp_id: None,
             tenant_id: None,
+            enrolled_device_keys: None,
             timeout: Duration::from_secs(120),
             interval: Duration::from_secs(2),
             report_dispatch: None,
@@ -122,6 +128,16 @@ impl ApprovalGuard {
             return Err("intyga: approval guard requires caller-provisioned approvers".into());
         }
         if options
+            .enrolled_device_keys
+            .as_ref()
+            .is_some_and(|keys| keys.iter().any(String::is_empty))
+        {
+            return Err(
+                "intyga: approval guard enrolled_device_keys must be an array of non-empty base64 keys"
+                    .into(),
+            );
+        }
+        if options
             .report_dispatch
             .is_some_and(|s| !(10..=86400).contains(&s))
         {
@@ -137,6 +153,7 @@ impl ApprovalGuard {
                 requirement: options.requirement,
                 requester_did: None,
                 tenant_id: options.tenant_id,
+                enrolled_device_keys: options.enrolled_device_keys,
             },
             verify_options: VerifyOptions {
                 expected_origin: options.expected_origin,

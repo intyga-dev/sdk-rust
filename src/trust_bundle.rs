@@ -21,7 +21,8 @@ use crate::approval_policy::{
     select_approval_rule, validate_exact_approval_policy, MAX_SAFE_INTEGER,
 };
 use crate::support::{
-    b64_decode_lenient, ensure_private_dir, js_trim, now_ms, parse_rfc3339_ms, write_private_file,
+    b64_decode_lenient, b64url_decode_strict, ensure_private_dir, js_string_of, js_to_fixed_1,
+    js_trim, now_ms, parse_rfc3339_ms, write_private_file,
 };
 
 /// Bundle `type` discriminator, inside the signed JWS payload.
@@ -81,6 +82,18 @@ pub struct BundlePolicy {
     pub require_hardware_key: bool,
     pub allowed_aaguids: Vec<String>,
     pub requester_cannot_approve: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub excluded_signer_dids: Option<Vec<String>>,
+    /// DIV §5a.4: only in a version 2 bundle, and only as `true` (`Some(true)`). A present `false`,
+    /// `null` or non-boolean binds as `Some(false)`, which a valid bundle never carries. No offline
+    /// challenge can be created under a rule that sets it — an offline key is not an enrolled
+    /// approver device (DIV §5a.3).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present_value_is_true_or_malformed"
+    )]
+    pub require_enrolled_device: Option<bool>,
     pub require_attested_requester: bool,
     pub allowed_issuers: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -100,6 +113,21 @@ pub struct BundlePolicy {
     pub auto_approve_window_end: Option<String>,
     /// Which approvers are eligible for THIS pattern. A subset of the bundle's `approvers`.
     pub approver_dids: Vec<String>,
+}
+
+impl BundlePolicy {
+    /// Whether this rule demands an enrolled approver device (DIV §4.3.2). Absent is false.
+    pub fn requires_enrolled_device(&self) -> bool {
+        self.require_enrolled_device == Some(true)
+    }
+}
+
+// A PRESENT `requireEnrolledDevice` is `true` or malformed: read as a raw value so `null` and a
+// non-boolean bind as `Some(false)` instead of reading as absent or failing the parse.
+fn present_value_is_true_or_malformed<'de, D: Deserializer<'de>>(
+    d: D,
+) -> Result<Option<bool>, D::Error> {
+    Ok(Some(Value::deserialize(d)? == Value::Bool(true)))
 }
 
 /// WebAuthn expectations pinned by the bundle signature, never inferred from a receipt.
@@ -127,6 +155,12 @@ pub struct TrustBundle {
     pub unmatched_action_policy: UnmatchedActionPolicy,
     pub issued_at: String,
     pub expires_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requester_controllers: Option<HashMap<String, Vec<String>>>,
+    /// Signed key facts for excluded identities only (DIV §4.4.6). They never expand the eligible
+    /// approver identities or their keys; see [`approver_anchor`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub controller_keys: Option<HashMap<String, Vec<String>>>,
 }
 
 /// What [`save_trust_bundle`] writes and [`load_trust_bundle`] reads: the bundle JWS plus the key it
@@ -245,13 +279,21 @@ fn valid_bundle_approver(a: &Value) -> bool {
         && (a.get("offlinePublicKeys").is_none() || non_empty_strings(a.get("offlinePublicKeys")))
 }
 
-/// `validBundlePolicy` over the raw payload: a complete v1 policy entry. Raw rather than typed
-/// because absent and `null` differ here — every nullable field must be PRESENT.
-fn valid_bundle_policy_value(value: &Value) -> bool {
+/// `validBundlePolicy` over the raw payload: a complete policy entry of bundle version `version`.
+/// Raw rather than typed because absent and `null` differ here — every nullable field must be
+/// PRESENT.
+fn valid_bundle_policy_value(value: &Value, version: Option<f64>) -> bool {
     let Some(p) = value.as_object() else {
         return false;
     };
     if p.get("signerClass").and_then(Value::as_str) != Some("human") {
+        return false;
+    }
+    // DIV §5a.4: version 2 admits `requireEnrolledDevice: true` and nothing else under that key; a
+    // version 1 bundle never carries it, so an older reader cannot meet it read as weaker.
+    if p.get("requireEnrolledDevice")
+        .is_some_and(|device| version != Some(2.0) || device != &Value::Bool(true))
+    {
         return false;
     }
     if !p
@@ -271,6 +313,20 @@ fn valid_bundle_policy_value(value: &Value) -> bool {
         "requireAttestedRequester",
     ] {
         if !p.get(field).is_some_and(Value::is_boolean) {
+            return false;
+        }
+    }
+    if let Some(excluded) = p.get("excludedSignerDids") {
+        let Some(values) = excluded.as_array() else {
+            return false;
+        };
+        // A set: a repeated DID is accepted, as in the reference, and deduplicated when signed.
+        if values.iter().any(|value| {
+            let Some(did) = value.as_str() else {
+                return true;
+            };
+            !valid_bundle_did(did)
+        }) {
             return false;
         }
     }
@@ -306,23 +362,70 @@ fn valid_bundle_policy_value(value: &Value) -> bool {
 }
 
 /// The typed counterpart of [`valid_bundle_policy_value`], for a bundle built in code.
-fn valid_bundle_policy(p: &BundlePolicy) -> bool {
+fn valid_bundle_policy(p: &BundlePolicy, version: i64) -> bool {
     let strings_ok = |v: &[String]| v.iter().all(|s| !s.is_empty());
     p.signer_class == "human"
+        && p.require_enrolled_device
+            .is_none_or(|device| version == 2 && device)
         && !js_blank(&p.action_pattern)
         && (1..=MAX_SAFE_INTEGER).contains(&p.required_approvals)
         && strings_ok(&p.approver_dids)
         && strings_ok(&p.allowed_aaguids)
         && strings_ok(&p.allowed_issuers)
         && strings_ok(&p.escalation_approver_dids)
+        && p.excluded_signer_dids
+            .as_ref()
+            .is_none_or(|values| values.iter().all(|did| valid_bundle_did(did)))
         && p.escalate_after_seconds
             .is_none_or(|n| (1..=MAX_SAFE_INTEGER).contains(&n))
         && p.auto_approve_day_of_week
             .is_none_or(|d| (0..=6).contains(&d))
 }
 
+pub(crate) fn valid_bundle_did(value: &str) -> bool {
+    value.len() <= 4096
+        && value.starts_with("did:")
+        && value.len() > 4
+        && !value.chars().any(|ch| ch <= '\u{20}' || ch == '\u{7f}')
+}
+
+/// `controllerKeys`: valid DIDs, each mapped to non-empty key strings.
+fn valid_controller_keys(facts: &HashMap<String, Vec<String>>) -> bool {
+    facts
+        .iter()
+        .all(|(did, keys)| valid_bundle_did(did) && keys.iter().all(|key| !key.is_empty()))
+}
+
+/// `validRequesterControllers` over the raw payload: an object mapping valid DIDs to DID lists.
+fn valid_requester_controllers_value(value: &Value) -> bool {
+    value.as_object().is_some_and(|map| {
+        map.iter().all(|(did, controllers)| {
+            valid_bundle_did(did)
+                && controllers.as_array().is_some_and(|list| {
+                    list.iter()
+                        .all(|c| c.as_str().is_some_and(valid_bundle_did))
+                })
+        })
+    })
+}
+
+/// `validControllerKeys` over the raw payload: an object mapping valid DIDs to non-empty key strings.
+fn valid_controller_keys_value(value: &Value) -> bool {
+    value.as_object().is_some_and(|map| {
+        map.iter().all(|(did, keys)| {
+            valid_bundle_did(did)
+                && keys.as_array().is_some_and(|list| {
+                    list.iter()
+                        .all(|k| k.as_str().is_some_and(|k| !k.is_empty()))
+                })
+        })
+    })
+}
+
 /// Verify a compact JWS bundle against a PINNED gateway key, and its freshness at `as_of` (default:
-/// now). Returns the bundle, or the reason it is refused.
+/// now). Returns the bundle, or the reason it is refused — the reference's reason, checked in the
+/// reference's order (docs/OFFLINE-APPROVAL-SDK.md, "Trust bundle"), so a bundle with several faults
+/// reports the same first one in every port.
 ///
 /// Only RS256 is accepted, and the `alg` header is checked against that fixed expectation rather than
 /// used to select an algorithm: trusting the token's own `alg` is the classic JWS confusion bug —
@@ -337,38 +440,58 @@ pub fn verify_trust_bundle(
         return Err("trust bundle is not a compact JWS".into());
     };
 
-    let header: Value = b64_decode_lenient(header_b64)
-        .and_then(|b| serde_json::from_slice(&b).ok())
+    let header: Value = b64url_decode_strict(header_b64)
+        .and_then(|b| serde_json::from_str(&String::from_utf8_lossy(&b)).ok())
         .ok_or("trust bundle header is not JSON")?;
     let Some(header) = header.as_object() else {
         return Err("invalid trust bundle header".into());
     };
-    match header.get("alg").and_then(Value::as_str) {
-        Some("RS256") => {}
-        other => {
+    match header.get("alg") {
+        Some(Value::String(alg)) if alg == "RS256" => {}
+        // `${header.alg ?? "(none)"}`: absent or null reads (none); anything else as JS prints it.
+        None | Some(Value::Null) => return Err("trust bundle alg must be RS256, got (none)".into()),
+        Some(other) => {
             return Err(format!(
                 "trust bundle alg must be RS256, got {}",
-                other.unwrap_or("(none)")
+                js_string_of(other)
             ))
         }
     }
 
+    // RS256 means an RSA key. A pinned EC key would otherwise get ECDSA verification under an RS256
+    // header — the key choice deciding the algorithm, which is the confusion the alg check exists for.
+    if gateway_jwk.get("kty").and_then(Value::as_str) != Some("RSA") {
+        return Err("pinned gateway key must be an RSA JWK".into());
+    }
     let key = pinned_rsa_key(gateway_jwk)
         .map_err(|why| format!("pinned gateway key is unusable: {why}"))?;
-    let signature = b64_decode_lenient(sig_b64).unwrap_or_default();
     let signing_input = format!("{header_b64}.{payload_b64}");
-    if !rs256_verifies(key, signing_input.as_bytes(), &signature) {
+    let verified = b64url_decode_strict(sig_b64)
+        .is_some_and(|signature| rs256_verifies(key, signing_input.as_bytes(), &signature));
+    if !verified {
         return Err("trust bundle signature does not verify against the pinned gateway key".into());
     }
 
-    let payload: Value = b64_decode_lenient(payload_b64)
+    let payload: Value = b64url_decode_strict(payload_b64)
         .and_then(|b| serde_json::from_str(&String::from_utf8_lossy(&b)).ok())
         .ok_or("trust bundle payload is not JSON")?;
     let Some(raw) = payload.as_object() else {
         return Err("invalid trust bundle payload".into());
     };
+    // DIV §5a.4: version 2 exists only to carry requireEnrolledDevice, so a version 2 bundle with no
+    // such entry is an unsupported version — one policy has one form, and the refusal (and its order)
+    // stays exactly what a version 1 reader reports for any unknown version.
+    let version = raw.get("v").and_then(Value::as_f64);
+    let device_rule = raw
+        .get("policy")
+        .and_then(Value::as_array)
+        .is_some_and(|rules| {
+            rules
+                .iter()
+                .any(|rule| rule.get("requireEnrolledDevice") == Some(&Value::Bool(true)))
+        });
     if raw.get("type").and_then(Value::as_str) != Some(DIV_TRUST_BUNDLE_TYPE)
-        || raw.get("v").and_then(Value::as_f64) != Some(1.0)
+        || (version != Some(1.0) && !(version == Some(2.0) && device_rule))
     {
         return Err("unsupported trust bundle type or version".into());
     }
@@ -377,7 +500,7 @@ pub fn verify_trust_bundle(
         .and_then(Value::as_str)
         .is_some_and(|tenant| !tenant.is_empty())
     {
-        return Err("trust bundle requires a non-empty tenantId".into());
+        return Err("trust bundle tenantId must be a non-empty string".into());
     }
     if let Some(pins) = raw.get("webauthn") {
         if !["origin", "rpId"].iter().all(|k| {
@@ -402,44 +525,90 @@ pub fn verify_trust_bundle(
     if !approvers.iter().all(valid_bundle_approver) {
         return Err("invalid bundle approver keys".into());
     }
-    if !raw
-        .get("policy")
-        .and_then(Value::as_array)
-        .is_some_and(|p| p.iter().all(valid_bundle_policy_value))
-    {
-        return Err("trust bundle carries invalid or incomplete policy".into());
-    }
-    let bundle: TrustBundle = serde_json::from_value(payload.clone())
-        .map_err(|e| format!("trust bundle payload does not have the expected shape: {e}"))?;
-
     // A key listed as both ordinary and offline-only would undo the split the second list exists for.
-    let ordinary: Vec<&String> = bundle
-        .approvers
+    let ordinary: Vec<&Value> = approvers
         .iter()
-        .flat_map(|a| &a.public_keys)
+        .filter_map(|a| a.get("publicKeys").and_then(Value::as_array))
+        .flatten()
         .collect();
-    if bundle.approvers.iter().any(|a| {
-        a.offline_public_keys
-            .iter()
-            .flatten()
-            .any(|k| ordinary.contains(&k))
+    if approvers.iter().any(|a| {
+        a.get("offlinePublicKeys")
+            .and_then(Value::as_array)
+            .is_some_and(|keys| keys.iter().any(|k| ordinary.contains(&k)))
     }) {
         return Err("trust bundle lists an offline signing key as an ordinary key".into());
     }
-    if let Err(conflict) = validate_exact_approval_policy(&bundle.policy) {
+    // Present means well-formed, as in the reference: an explicit null is not "absent".
+    if raw
+        .get("controllerKeys")
+        .is_some_and(|facts| !valid_controller_keys_value(facts))
+    {
+        return Err("trust bundle carries malformed controller key facts".into());
+    }
+    if raw
+        .get("requesterControllers")
+        .is_some_and(|mapping| !valid_requester_controllers_value(mapping))
+    {
+        return Err("trust bundle carries malformed requester controllers".into());
+    }
+    let policy_ok = raw
+        .get("policy")
+        .and_then(Value::as_array)
+        .is_some_and(|p| {
+            p.iter()
+                .all(|entry| valid_bundle_policy_value(entry, version))
+        });
+    let policy: Vec<BundlePolicy> = policy_ok
+        .then(|| serde_json::from_value(raw["policy"].clone()).ok())
+        .flatten()
+        .ok_or("trust bundle carries invalid or incomplete policy")?;
+    if let Err(conflict) = validate_exact_approval_policy(&policy) {
         return Err(format!(
             "trust bundle has invalid exact-action policy: {}",
             conflict.fields.join(", ")
         ));
     }
-    if bundle.unmatched_action_policy == UnmatchedActionPolicy::Baseline
-        && !bundle.policy.iter().any(|r| r.action_pattern == "*")
+    if raw.get("unmatchedActionPolicy").and_then(Value::as_str) == Some("BASELINE")
+        && !policy.iter().any(|r| r.action_pattern == "*")
     {
         return Err("trust bundle has no baseline for unknown actions".into());
     }
+    // Freshness over the raw strings: a non-string timestamp is an unreadable one, as in the reference.
+    freshness_problem(
+        raw.get("issuedAt").and_then(Value::as_str),
+        raw.get("expiresAt").and_then(Value::as_str),
+        as_of,
+    )?;
+    serde_json::from_value(payload.clone())
+        .map_err(|e| format!("trust bundle payload does not have the expected shape: {e}"))
+}
 
-    check_trust_bundle_freshness(&bundle, as_of)?;
-    Ok(bundle)
+fn freshness_problem(
+    issued_at: Option<&str>,
+    expires_at: Option<&str>,
+    as_of: Option<SystemTime>,
+) -> Result<(), String> {
+    let now = now_ms(as_of);
+    let expiry = expires_at
+        .and_then(parse_rfc3339_ms)
+        .ok_or("trust bundle expiresAt is not a valid RFC3339 timestamp")?;
+    if now > expiry {
+        return Err(format!(
+            "trust bundle expired at {} — export a fresh one",
+            expires_at.unwrap_or_default()
+        ));
+    }
+    let issued = issued_at
+        .and_then(parse_rfc3339_ms)
+        .ok_or("trust bundle issuedAt is not a valid RFC3339 timestamp")?;
+    let age_ms = now - issued;
+    if age_ms > MAX_TRUST_BUNDLE_AGE_DAYS * DAY_MS {
+        return Err(format!(
+            "trust bundle is {} days old, over the {MAX_TRUST_BUNDLE_AGE_DAYS}-day maximum — export a fresh one",
+            js_to_fixed_1(age_ms as f64 / DAY_MS as f64)
+        ));
+    }
+    Ok(())
 }
 
 /// Recheck a verified bundle's freshness — after an out-of-band signing ceremony, for instance —
@@ -452,25 +621,7 @@ pub fn check_trust_bundle_freshness(
     bundle: &TrustBundle,
     as_of: Option<SystemTime>,
 ) -> Result<(), String> {
-    let now = now_ms(as_of);
-    let expiry = parse_rfc3339_ms(&bundle.expires_at)
-        .ok_or("trust bundle expiresAt is not a valid RFC3339 timestamp")?;
-    if now > expiry {
-        return Err(format!(
-            "trust bundle expired at {} — export a fresh one",
-            bundle.expires_at
-        ));
-    }
-    let issued = parse_rfc3339_ms(&bundle.issued_at)
-        .ok_or("trust bundle issuedAt is not a valid RFC3339 timestamp")?;
-    let age_ms = now.saturating_sub(issued);
-    if age_ms > MAX_TRUST_BUNDLE_AGE_DAYS * DAY_MS {
-        return Err(format!(
-            "trust bundle is {:.1} days old, over the {MAX_TRUST_BUNDLE_AGE_DAYS}-day maximum — export a fresh one",
-            age_ms as f64 / DAY_MS as f64
-        ));
-    }
-    Ok(())
+    freshness_problem(Some(&bundle.issued_at), Some(&bundle.expires_at), as_of)
 }
 
 /// Write a bundle and its pinned verification key into `dir` (`trust-bundle.jws`,
@@ -507,64 +658,161 @@ pub fn load_trust_bundle(
     verify_trust_bundle(js_trim(&jws), &jwk, as_of)
 }
 
-/// Build a DID-mode trust anchor from the bundle.
+/// Why [`try_approver_anchor`] / [`try_approver_anchor_excluding`] refused to build an anchor.
+pub const OFFLINE_INTENT_ANCHOR_UNRESTRICTED: &str =
+    "offline-intent anchors require an explicit eligible DID restriction";
+/// The refusal for a bundle whose signed `controllerKeys` are malformed (DIV §5a.4).
+pub const MALFORMED_CONTROLLER_KEY_FACTS: &str = "Malformed controller key facts";
+
+/// Build a DID-mode trust anchor from the bundle, failing CLOSED: on any refusal (see
+/// [`try_approver_anchor`]) it returns an empty anchor that trusts nobody, so the refusal surfaces
+/// later as an unverifiable receipt. Prefer [`try_approver_anchor`], which reports the refusal.
 ///
 /// DID mode, and that is load-bearing: quorum must count distinct APPROVERS, and a delegation names
 /// identities. Flattening every key into one allowlist would let one approver holding a software key
 /// and two passkeys satisfy a 3-of-N quorum alone.
-///
-/// `limit_to_dids` narrows the eligible set (never widens it). [`BundleAnchorPurpose::OfflineIntent`]
-/// requires an explicit restriction; omission returns an empty anchor so all offline keys in a
-/// tenant bundle cannot become eligible merely because the caller omitted this action's approvers.
 pub fn approver_anchor(
     bundle: &TrustBundle,
     limit_to_dids: Option<&[String]>,
     purpose: BundleAnchorPurpose,
 ) -> ApproverTrustAnchor {
-    if purpose == BundleAnchorPurpose::OfflineIntent && limit_to_dids.is_none() {
-        return ApproverTrustAnchor::DidsMultiKey {
+    approver_anchor_excluding(bundle, limit_to_dids, purpose, &[])
+}
+
+/// [`approver_anchor`] with `excluded_dids`; fails CLOSED with an empty anchor on any refusal.
+/// Prefer [`try_approver_anchor_excluding`], which reports the refusal.
+pub fn approver_anchor_excluding(
+    bundle: &TrustBundle,
+    limit_to_dids: Option<&[String]>,
+    purpose: BundleAnchorPurpose,
+    excluded_dids: &[String],
+) -> ApproverTrustAnchor {
+    try_approver_anchor_excluding(bundle, limit_to_dids, purpose, excluded_dids).unwrap_or_else(
+        |_| ApproverTrustAnchor::DidsMultiKey {
             dids: Vec::new(),
             resolve: Box::new(|_| Vec::new()),
-        };
+        },
+    )
+}
+
+/// Build a DID-mode trust anchor from the bundle — the reference's `approverAnchor`, refusals
+/// included.
+///
+/// `limit_to_dids` narrows the eligible set (never widens it). [`BundleAnchorPurpose::OfflineIntent`]
+/// requires an explicit restriction and otherwise refuses with
+/// [`OFFLINE_INTENT_ANCHOR_UNRESTRICTED`]: admitting every offline key in a tenant bundle would let
+/// an ineligible approver satisfy this action's quorum. Malformed signed `controllerKeys` refuse with
+/// [`MALFORMED_CONTROLLER_KEY_FACTS`].
+///
+/// The resolver knows the keys of EVERY bundle approver, so the verifier can refuse an eligible DID
+/// signing under another approver's key. Eligibility remains `dids`.
+pub fn try_approver_anchor(
+    bundle: &TrustBundle,
+    limit_to_dids: Option<&[String]>,
+    purpose: BundleAnchorPurpose,
+) -> Result<ApproverTrustAnchor, String> {
+    try_approver_anchor_excluding(bundle, limit_to_dids, purpose, &[])
+}
+
+/// [`try_approver_anchor`], with `excluded_dids` additionally receiving their signed
+/// `controllerKeys` facts, so the verifier can refuse an eligible DID signing under an excluded
+/// identity's key (DIV §4.4.6). Facts for any other DID are never merged, and never add a DID to
+/// the eligible set.
+pub fn try_approver_anchor_excluding(
+    bundle: &TrustBundle,
+    limit_to_dids: Option<&[String]>,
+    purpose: BundleAnchorPurpose,
+    excluded_dids: &[String],
+) -> Result<ApproverTrustAnchor, String> {
+    if purpose == BundleAnchorPurpose::OfflineIntent && limit_to_dids.is_none() {
+        return Err(OFFLINE_INTENT_ANCHOR_UNRESTRICTED.into());
     }
     let mut dids: Vec<String> = Vec::new();
     let mut by_did: HashMap<String, Vec<String>> = HashMap::new();
-    for approver in bundle
-        .approvers
-        .iter()
-        .filter(|a| limit_to_dids.is_none_or(|limit| limit.contains(&a.did)))
-    {
+    for approver in &bundle.approvers {
         let mut keys = approver.public_keys.clone();
         if purpose == BundleAnchorPurpose::OfflineIntent {
             keys.extend(approver.offline_public_keys.iter().flatten().cloned());
         }
         // A Map keyed by DID, as in the reference: first position, last value.
-        if !by_did.contains_key(&approver.did) {
+        if limit_to_dids.is_none_or(|limit| limit.contains(&approver.did))
+            && !dids.contains(&approver.did)
+        {
             dids.push(approver.did.clone());
         }
         by_did.insert(approver.did.clone(), keys);
     }
-    ApproverTrustAnchor::DidsMultiKey {
+    if let Some(facts) = &bundle.controller_keys {
+        if !valid_controller_keys(facts) {
+            return Err(MALFORMED_CONTROLLER_KEY_FACTS.into());
+        }
+        for did in excluded_dids {
+            let Some(extra) = facts.get(did) else {
+                continue;
+            };
+            // `new Set([...existing, ...facts])` in the reference: de-duplicated, existing first.
+            let keys = by_did.entry(did.clone()).or_default();
+            let mut merged: Vec<String> = Vec::with_capacity(keys.len() + extra.len());
+            for key in keys.iter().chain(extra) {
+                if !merged.contains(key) {
+                    merged.push(key.clone());
+                }
+            }
+            *keys = merged;
+        }
+    }
+    Ok(ApproverTrustAnchor::DidsMultiKey {
         dids,
         resolve: Box::new(move |did| by_did.get(did).cloned().unwrap_or_default()),
-    }
+    })
 }
 
-/// Resolve the requirement for an action from the bundle's policy projection.
+/// Resolve the requirement for an action from the bundle's policy projection, with no requester.
 ///
 /// Exact-ID selection (see [`crate::approval_policy`]): the exact rule, else the `*` rule only under
 /// `BASELINE`. `None` — a refusal — when the bundle or any rule is malformed, the policy conflicts,
 /// the action is unmatched, the rule has fewer distinct approvers than its quorum, or it uses a
 /// control an offline ceremony cannot reproduce (`requireAttestedRequester`, `allowedIssuers`,
-/// escalation, an auto-approve requester).
+/// escalation, an auto-approve requester). A rule with `requesterCannotApprove` also returns `None`
+/// here: its requirement is incomplete without the requester's signed controllers (DIV §5a.4), so use
+/// [`requirement_for_requester`].
 pub fn requirement_for(
     bundle: &TrustBundle,
     action_type: &str,
     display: &str,
 ) -> Option<ResolvedRequirement> {
-    if bundle.v != 1
+    let resolved = select_requirement(bundle, action_type, display)?;
+    if resolved.requirement.requester_cannot_approve {
+        return None;
+    }
+    Some(resolved)
+}
+
+/// The reference's `requirementFor(bundle, actionType, display, requesterDid?)` in one call:
+/// `None` for the requester means [`requirement_for`].
+pub fn requirement_for_optional_requester(
+    bundle: &TrustBundle,
+    action_type: &str,
+    display: &str,
+    requester_did: Option<&str>,
+) -> Option<ResolvedRequirement> {
+    match requester_did {
+        Some(did) => requirement_for_requester(bundle, action_type, display, did),
+        None => requirement_for(bundle, action_type, display),
+    }
+}
+
+fn select_requirement(
+    bundle: &TrustBundle,
+    action_type: &str,
+    display: &str,
+) -> Option<ResolvedRequirement> {
+    if !(bundle.v == 1 || bundle.v == 2)
         || bundle.bundle_type != DIV_TRUST_BUNDLE_TYPE
-        || !bundle.policy.iter().all(valid_bundle_policy)
+        || !bundle
+            .policy
+            .iter()
+            .all(|entry| valid_bundle_policy(entry, bundle.v))
     {
         return None;
     }
@@ -600,9 +848,50 @@ pub fn requirement_for(
             allowed_aaguids: winner.allowed_aaguids.clone(),
             requester_cannot_approve: winner.requester_cannot_approve,
             signer_class: "human".into(),
+            // Sorted and deduplicated, as in the reference: the SET is the policy.
+            excluded_signer_dids: winner.excluded_signer_dids.as_ref().map(|dids| {
+                let mut dids = dids.clone();
+                dids.sort_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
+                dids.dedup();
+                dids
+            }),
+            // Carried, never dropped: the offline ceremony refuses it explicitly (DIV §5a.3 step 4)
+            // and a relying party's step-3d floor built from this requirement keeps demanding it.
+            require_enrolled_device: winner.requires_enrolled_device().then_some(true),
         },
         approver_dids: winner.approver_dids.clone(),
     })
+}
+
+/// Resolve policy for a concrete requester, binding the bundle's controller snapshot whenever the
+/// selected rule requires independent approval: `None` when that rule's requester has no signed
+/// `requesterControllers` entry, or the map is malformed (DIV §5a.4 — no requester-only fallback).
+pub fn requirement_for_requester(
+    bundle: &TrustBundle,
+    action_type: &str,
+    display: &str,
+    requester_did: &str,
+) -> Option<ResolvedRequirement> {
+    let mut resolved = select_requirement(bundle, action_type, display)?;
+    if resolved.requirement.requester_cannot_approve {
+        let mapping = bundle.requester_controllers.as_ref()?;
+        if mapping.iter().any(|(requester, controllers)| {
+            !valid_bundle_did(requester) || controllers.iter().any(|did| !valid_bundle_did(did))
+        }) {
+            return None;
+        }
+        let controllers = mapping.get(requester_did)?;
+        let mut excluded = resolved
+            .requirement
+            .excluded_signer_dids
+            .clone()
+            .unwrap_or_default();
+        excluded.extend(controllers.iter().cloned());
+        excluded.sort_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
+        excluded.dedup();
+        resolved.requirement.excluded_signer_dids = Some(excluded);
+    }
+    Some(resolved)
 }
 
 #[cfg(test)]
@@ -660,7 +949,10 @@ mod tenant_binding_tests {
             }
             let (token, jwk) = jws(&payload, &key);
             let error = verify_trust_bundle(&token, &jwk, None).unwrap_err();
-            assert!(error.contains("non-empty tenantId"), "{error}");
+            assert!(
+                error.contains("tenantId must be a non-empty string"),
+                "{error}"
+            );
         }
     }
 }

@@ -46,7 +46,8 @@ use crate::support::{
     write_private_file,
 };
 use crate::trust_bundle::{
-    approver_anchor, check_trust_bundle_freshness, load_trust_bundle, requirement_for,
+    check_trust_bundle_freshness, load_trust_bundle,
+    requirement_for_requester as bind_requirement_for_requester, try_approver_anchor_excluding,
     BundleAnchorPurpose, TrustBundle,
 };
 
@@ -165,14 +166,20 @@ pub fn create_offline_challenge(
         .as_deref()
         .filter(|tenant| !tenant.is_empty())
     else {
-        return Err("the verified trust bundle must contain a non-empty tenantId".into());
+        return Err("trust bundle tenantId must be a non-empty string".into());
     };
     // DIV §3 Invariant 5 (Target Isolation): a blank target binds no execution environment, so the
     // approval would verify at every relying party that also asserts it.
     if js_trim(&action.target).is_empty() {
         return Err("target is required (DIV Target Isolation)".into());
     }
-    let resolved = requirement_for(bundle, &action.action_type, &action.display).ok_or_else(|| {
+    let resolved = bind_requirement_for_requester(
+        bundle,
+        &action.action_type,
+        &action.display,
+        &requester.did,
+    )
+    .ok_or_else(|| {
         format!(
             "the trust bundle has no approval rule matching \"{}\" that can be selected unambiguously — configure the rule or export a fresh bundle with rule-selection metadata (DIV §5a.3)",
             action.action_type
@@ -184,6 +191,13 @@ pub fn create_offline_challenge(
     if resolved.requirement.requires_hardware_credential() {
         return Err(format!(
             "\"{}\" requires a hardware-backed WebAuthn credential, which cannot be produced offline — this action cannot be approved out of band (DIV §5a.3)",
+            action.action_type
+        ));
+    }
+    // Same class of refusal: an offline key is never an enrolled approver device key (DIV §5a.3).
+    if resolved.requirement.require_enrolled_device == Some(true) {
+        return Err(format!(
+            "\"{}\" requires an enrolled approver device, which cannot sign offline — this action cannot be approved out of band (DIV §5a.3)",
             action.action_type
         ));
     }
@@ -207,14 +221,14 @@ pub fn create_offline_challenge(
     // differ between sealing and use, so a delegation sealed against a permissive rule could
     // otherwise overwrite a strict rule's quorum with its own and still verify.
     if let Some(d) = &opts.delegation {
-        if d.tenant_id.as_deref() != Some(tenant_id) {
-            return Err("this delegation is not bound to the verified trust bundle tenant".into());
-        }
         if d.delegated_quorum < resolved.requirement.required_approvals {
             return Err(format!(
                 "this delegation would lower the quorum for \"{}\" from {} to {}. A delegation may narrow WHO approves, never HOW MANY (DIV §5a.5)",
                 action.action_type, resolved.requirement.required_approvals, d.delegated_quorum
             ));
+        }
+        if d.tenant_id.as_deref() != Some(tenant_id) {
+            return Err("delegation and trust bundle belong to different tenants".into());
         }
     }
 
@@ -227,6 +241,17 @@ pub fn create_offline_challenge(
         approver_dids = d.delegated_to.clone();
     }
 
+    // The reference refuses this while canonicalizing, after every check above.
+    if requester
+        .credential_issuer_did
+        .as_deref()
+        .is_some_and(|did| !crate::trust_bundle::valid_bundle_did(did))
+    {
+        return Err(
+            "the action cannot be canonicalized: credentialIssuerDid must be a valid DID".into(),
+        );
+    }
+    // TS returns this as a refusal with a fixed prefix (docs/OFFLINE-APPROVAL-SDK.md).
     let canonical_payload = canonical_offline_intent_payload_with_tenant(
         &action.target,
         &action.action_type,
@@ -239,7 +264,7 @@ pub fn create_offline_challenge(
         &expires_at,
         Some(tenant_id),
     )
-    .map_err(|why| format!("the challenge cannot be canonicalized: {why}"))?;
+    .map_err(|why| format!("the action cannot be canonicalized: {why}"))?;
 
     Ok(OfflineChallenge {
         verification_code: verification_code(&canonical_payload),
@@ -310,11 +335,8 @@ pub fn decode_challenge_envelope(envelope: &str) -> Result<DecodedChallenge, Str
     match parsed.get("type") {
         Some(Value::String(t)) if t == DIV_OFFLINE_INTENT_TYPE => {}
         other => {
-            let shown = match other {
-                Some(Value::String(t)) => t.clone(),
-                Some(v) => v.to_string(),
-                None => "undefined".into(),
-            };
+            // `String(parsed.type)` in the reference.
+            let shown = other.map_or_else(|| "undefined".into(), crate::support::js_string_of);
             return Err(format!(
                 "this is a {shown} payload, not an offline approval challenge — refusing to sign it"
             ));
@@ -325,6 +347,21 @@ pub fn decode_challenge_envelope(envelope: &str) -> Result<DecodedChallenge, Str
     // re-serializes identically, and the approver would then review — and sign — something no
     // relying party builds. Every SDK refuses the same shapes (docs/OFFLINE-APPROVAL-SDK.md).
     let shape = |problem: &str| format!("challenge payload {problem} — refusing to sign it");
+    let version = parsed.get("v").and_then(Value::as_f64);
+    if version != Some(1.0) && version != Some(2.0) {
+        return Err(shape("has an unsupported DIV version"));
+    }
+    if version == Some(2.0)
+        && !parsed
+            .get("tenantId")
+            .and_then(Value::as_str)
+            .is_some_and(|t| !t.is_empty())
+    {
+        return Err(shape("is missing a non-empty tenantId"));
+    }
+    if version == Some(1.0) && parsed.get("tenantId").is_some() {
+        return Err(shape("carries tenantId under legacy DIV v1"));
+    }
     let text = |key: &str| -> Result<String, String> {
         match parsed.get(key) {
             Some(Value::String(s)) => Ok(s.clone()),
@@ -350,13 +387,44 @@ pub fn decode_challenge_envelope(envelope: &str) -> Result<DecodedChallenge, Str
         }
         _ => return Err(shape("requester is not an identity")),
     };
+    // A present non-boolean `requireEnrolledDevice` (`null` included) binds as `Some(false)`, which the
+    // builder would silently omit; the reference's builder throws on it instead, so it is refused as
+    // uncanonicalizable below, at the reference's position.
+    let enrolled_device_not_boolean = parsed
+        .get("requirement")
+        .and_then(|r| r.get("requireEnrolledDevice"))
+        .is_some_and(|device| !device.is_boolean());
     let requirement: ApprovalRequirement = match parsed.get("requirement") {
-        Some(r @ Value::Object(_)) => serde_json::from_value(r.clone())
-            .map_err(|_| shape("requirement is not a valid approval requirement"))?,
+        Some(r @ Value::Object(o)) => {
+            // DIV §4.3.2 types, not merely bytes that re-serialize: `requiredApprovals: 1.5`
+            // canonicalizes to itself, yet no verifier would count toward it.
+            let safe_quorum = o
+                .get("requiredApprovals")
+                .and_then(Value::as_f64)
+                .is_some_and(|n| n.fract() == 0.0 && (1.0..=9_007_199_254_740_991.0).contains(&n));
+            let typed = safe_quorum
+                && o.get("requireHardwareKey").is_some_and(Value::is_boolean)
+                && o.get("requesterCannotApprove")
+                    .is_some_and(Value::is_boolean)
+                && o.get("allowedAaguids")
+                    .and_then(Value::as_array)
+                    .is_some_and(|a| a.iter().all(Value::is_string))
+                && o.get("signerClass").is_some_and(Value::is_string);
+            if !typed {
+                return Err(shape("requirement is not a valid approval requirement"));
+            }
+            serde_json::from_value(r.clone())
+                .map_err(|_| shape("requirement is not a valid approval requirement"))?
+        }
         _ => return Err(shape("requirement is not a JSON object")),
     };
 
     let tenant_id = parsed.get("tenantId").and_then(Value::as_str);
+    let uncanonicalizable =
+        || "challenge payload carries values that cannot be canonicalized — refusing to sign it";
+    if enrolled_device_not_boolean {
+        return Err(uncanonicalizable().into());
+    }
     let rebuilt = canonical_offline_intent_payload_with_tenant(
         &target,
         &action_type,
@@ -369,10 +437,7 @@ pub fn decode_challenge_envelope(envelope: &str) -> Result<DecodedChallenge, Str
         &expires_at,
         tenant_id,
     )
-    .map_err(|_| {
-        "challenge payload carries values that cannot be canonicalized — refusing to sign it"
-            .to_string()
-    })?;
+    .map_err(|_| uncanonicalizable().to_string())?;
     if rebuilt != canonical_payload {
         return Err(
             "challenge payload is not canonical — re-serializing it produces different bytes, so a signature over it would verify nowhere"
@@ -547,28 +612,27 @@ pub fn sign_challenge_envelope(
     opts: &SignOptions,
 ) -> Result<SignedChallenge, String> {
     let challenge = decode_challenge_envelope(envelope)?;
+    // v1 remains decodable for archived evidence, but every NEW signature must be tenant-bound.
+    if !challenge
+        .tenant_id
+        .as_deref()
+        .is_some_and(|tenant| !tenant.is_empty())
+    {
+        return Err("legacy DIV v1 challenges are archival-only and cannot be signed".into());
+    }
     // A timestamp we cannot read is not one we can say is still valid.
     let expiry = parse_rfc3339_ms(&challenge.expires_at)
         .ok_or("expiresAt is not a valid RFC3339 timestamp — refusing to sign")?;
     if expiry <= now_ms(opts.as_of) {
         return Err("this challenge has already expired — ask for a fresh one".into());
     }
-    if !challenge
-        .tenant_id
-        .as_deref()
-        .is_some_and(|tenant| !tenant.is_empty())
-    {
-        return Err(
-            "legacy v1 offline challenges cannot be newly signed; tenant-bound v2 is required"
-                .into(),
-        );
-    }
     if !opts.signer_did.starts_with("did:") {
         return Err("signerDid must be a DID".into());
     }
-    let key = opts.private_key.signing_key().map_err(|why| {
-        format!("could not read the private key as a P-256 (prime256v1) private key: {why}")
-    })?;
+    let key = opts
+        .private_key
+        .signing_key()
+        .map_err(|why| format!("could not read the private key: {why}"))?;
     let signature: Signature = key.sign(challenge.canonical_payload.as_bytes());
     let spki = {
         use p256::pkcs8::EncodePublicKey;
@@ -662,6 +726,11 @@ pub struct OfflineApprovalOptions<'a> {
     /// Holds `trust-bundle.jws` and `gateway-key.jwk.json` (see [`crate::save_trust_bundle`]).
     pub bundle_dir: PathBuf,
     /// This workload's own identity, bound into the signed bytes so approvers see who is asking.
+    ///
+    /// There is deliberately no credential-issuer option: DIV §4.3.1a requires the Issuing Service
+    /// to derive `requester.credentialIssuerDid` from an authenticated issuance record, which an
+    /// offline relying party does not hold. Controller exclusions come from the trusted bundle's
+    /// `requesterControllers` entry instead (DIV §5a.4), as in every other port.
     pub requester_did: String,
     /// How the operator gets the challenge to the approvers and the signatures back. This is a seam,
     /// not a default: transporting the envelope is a human, site-specific act (a terminal prompt, a
@@ -741,8 +810,17 @@ pub fn use_offline_approval(
     // ones who must have signed that entitlement away.
     let mut delegation: Option<VerifiedDelegation> = None;
     if let Some(dir) = &opts.delegation_dir {
-        let (found, reason) =
-            find_delegation(dir, &bundle, expected, &opts.requester_did, opts.as_of);
+        let (found, reason) = find_delegation(
+            dir,
+            &bundle,
+            expected,
+            &RequesterIdentity {
+                did: opts.requester_did.clone(),
+                attestation: None,
+                credential_issuer_did: None,
+            },
+            opts.as_of,
+        )?;
         if let Some(reason) = reason {
             opts.warn(&format!("⚠ OFFLINE APPROVAL: {reason}"));
         }
@@ -755,6 +833,7 @@ pub fn use_offline_approval(
         &RequesterIdentity {
             did: opts.requester_did.clone(),
             attestation: None,
+            credential_issuer_did: None,
         },
         &ChallengeOptions {
             window_minutes: opts.window_minutes,
@@ -764,8 +843,8 @@ pub fn use_offline_approval(
         },
     )?;
 
-    let raw = (opts.collect_signatures)(&challenge)
-        .map_err(|why| format!("signature collection did not complete: {why}"))?;
+    // A collection failure fails the approval with that error, unchanged, as in the reference.
+    let raw = (opts.collect_signatures)(&challenge)?;
     check_trust_bundle_freshness(&bundle, opts.as_of)?;
     if raw.is_empty() {
         return Err("no signatures were collected — the action is not approved".into());
@@ -787,8 +866,13 @@ pub fn use_offline_approval(
     // DIV §5 step 3d: the signed requirement is the signers' own statement, so it is held to the
     // bundle's ORDINARY rule, re-resolved here rather than read back from the challenge. Under a
     // delegation that is still the right floor: the delegated quorum was refused below it above.
-    let ordinary = requirement_for(&bundle, &expected.action_type, &expected.display)
-        .ok_or("no unambiguous approval rule applies to this action")?;
+    let ordinary = bind_requirement_for_requester(
+        &bundle,
+        &expected.action_type,
+        &expected.display,
+        &opts.requester_did,
+    )
+    .ok_or("no unambiguous approval rule applies to this action")?;
     let verified = verify_approval_receipt_with_options(
         &receipt,
         &Expected {
@@ -799,13 +883,19 @@ pub fn use_offline_approval(
             requester_did: Some(opts.requester_did.clone()),
             // Restricted to the approvers eligible for THIS action. The one place offline signing
             // keys count: this receipt is a div-offline-intent.
-            approvers: approver_anchor(
+            approvers: try_approver_anchor_excluding(
                 &bundle,
                 Some(&challenge.approver_dids),
                 BundleAnchorPurpose::OfflineIntent,
-            ),
+                &excluded_dids_for(
+                    &ordinary.requirement,
+                    &opts.requester_did,
+                    challenge.requester.credential_issuer_did.as_deref(),
+                ),
+            )?,
             requirement: Some(requirement_floor_of(&ordinary.requirement)),
             tenant_id: bundle.tenant_id.clone(),
+            enrolled_device_keys: None,
         },
         &VerifyOptions {
             allow_offline: true,
@@ -870,6 +960,8 @@ fn requirement_floor_of(rule: &ApprovalRequirement) -> RequirementFloor {
         required_approvals: rule.required_approvals,
         requester_cannot_approve: rule.requester_cannot_approve,
         require_hardware_key: rule.require_hardware_key,
+        require_enrolled_device: rule.require_enrolled_device == Some(true),
+        excluded_signer_dids: rule.excluded_signer_dids.clone(),
     }
 }
 
@@ -887,6 +979,32 @@ fn json_files_in_name_order(dir: &Path) -> Option<Vec<(String, PathBuf)>> {
     Some(files)
 }
 
+/// The identities the signed rule bars from approving: its `excludedSignerDids`, plus the requester
+/// and its credential issuer under `requesterCannotApprove`. Their bundle key facts are handed to the
+/// anchor so an alias of one of their keys is refused (DIV §4.4.6).
+fn excluded_dids_for(
+    requirement: &ApprovalRequirement,
+    requester_did: &str,
+    issuer_did: Option<&str>,
+) -> Vec<String> {
+    let mut dids: Vec<String> = Vec::new();
+    let mut add = |did: &str| {
+        if !dids.iter().any(|d| d == did) {
+            dids.push(did.to_string());
+        }
+    };
+    for did in requirement.excluded_signer_dids.iter().flatten() {
+        add(did);
+    }
+    if requirement.requester_cannot_approve {
+        add(requester_did);
+        if let Some(issuer) = issuer_did.filter(|d| !d.is_empty()) {
+            add(issuer);
+        }
+    }
+    dids
+}
+
 /// Find and verify a delegation covering this exact action. A file that does not apply is REPORTED
 /// (the second value), not silently skipped: a delegation the operator believes they hold but which
 /// does not apply is exactly what they need told during an incident.
@@ -894,20 +1012,22 @@ fn find_delegation(
     dir: &Path,
     bundle: &TrustBundle,
     expected: &OfflineAction,
-    requester_did: &str,
+    requester: &RequesterIdentity,
     as_of: Option<SystemTime>,
-) -> (Option<VerifiedDelegation>, Option<String>) {
-    let Some(resolved) = requirement_for(bundle, &expected.action_type, &expected.display) else {
-        return (
+) -> Result<(Option<VerifiedDelegation>, Option<String>), String> {
+    let Some(resolved) = bind_requirement_for_requester(
+        bundle,
+        &expected.action_type,
+        &expected.display,
+        &requester.did,
+    ) else {
+        return Ok((
             None,
-            Some(
-                "no unambiguous ordinary approval rule applies to this delegation — export a fresh trust bundle"
-                    .into(),
-            ),
-        );
+            Some("no unambiguous ordinary approval rule applies to this delegation — export a fresh trust bundle".into()),
+        ));
     };
     let Some(files) = json_files_in_name_order(dir) else {
-        return (None, None);
+        return Ok((None, None));
     };
 
     let ordinary = &resolved.requirement;
@@ -934,18 +1054,28 @@ fn find_delegation(
                 nonce: String::new(),
                 action_type: expected.action_type.clone(),
                 params: expected.params.clone(),
-                requester_did: Some(requester_did.to_string()),
+                requester_did: Some(requester.did.clone()),
                 // The ORDINARY approver set — whoever may approve this action is who must have
                 // delegated it. Ordinary keys only: an offline signing key never seals a delegation.
-                approvers: approver_anchor(
+                // A refused anchor aborts the search, as the reference's throw does.
+                approvers: try_approver_anchor_excluding(
                     bundle,
                     Some(&resolved.approver_dids),
                     BundleAnchorPurpose::Ordinary,
-                ),
+                    &excluded_dids_for(
+                        ordinary,
+                        &requester.did,
+                        receipt
+                            .requester
+                            .as_ref()
+                            .and_then(|r| r.credential_issuer_did.as_deref()),
+                    ),
+                )?,
                 // §5a.5: the sealing requirement may not be weaker than the ordinary rule. The AAGUID
                 // comparison below stays, because the floor does not cover allowedAaguids.
                 requirement: Some(requirement_floor_of(ordinary)),
                 tenant_id: bundle.tenant_id.clone(),
+                enrolled_device_keys: None,
             },
             &VerifyOptions {
                 as_of_unix_secs: as_of.map(|t| unix_ms(t).div_euclid(1_000)),
@@ -980,7 +1110,18 @@ fn find_delegation(
                             .any(|a| !ordinary.allowed_aaguids.contains(a)));
                 sealed.required_approvals < ordinary.required_approvals
                     || (ordinary.require_hardware_key && !sealed.require_hardware_key)
+                    // A delegation can never carry requireEnrolledDevice (DIV §4.3.2), so it can
+                    // never be as strict as an ordinary rule that demands an enrolled device.
+                    || ordinary.require_enrolled_device == Some(true)
                     || (ordinary.requester_cannot_approve && !sealed.requester_cannot_approve)
+                    || ordinary
+                        .excluded_signer_dids
+                        .as_ref()
+                        .is_some_and(|required| {
+                            sealed.excluded_signer_dids.as_ref().is_none_or(|signed| {
+                                required.iter().any(|did| !signed.contains(did))
+                            })
+                        })
                     || weaker_aaguids
             }
         };
@@ -990,15 +1131,15 @@ fn find_delegation(
             ));
             continue;
         }
-        return (Some(delegation), None);
+        return Ok((Some(delegation), None));
     }
     if rejected.is_empty() {
-        (None, None)
+        Ok((None, None))
     } else {
-        (
+        Ok((
             None,
             Some(format!("no delegation applies ({})", rejected.join("; "))),
-        )
+        ))
     }
 }
 

@@ -44,7 +44,8 @@ pub use execution_evidence::{
 // The policy `evidence_policy_from_file` returns, nameable without a direct intyga-verify dependency
 // (as `ApproverTrustAnchor` is for the trust anchor, below).
 pub use guard::{
-    ApprovalGuard, ApprovalGuardError, ApprovalGuardOptions, DispatchErrorHandler, DispatchReportError,
+    ApprovalGuard, ApprovalGuardError, ApprovalGuardOptions, DispatchErrorHandler,
+    DispatchReportError,
 };
 pub use intyga_verify::execution::{ExecutionEvidencePolicy, TrustedSourceKey};
 pub use offline::{
@@ -57,14 +58,16 @@ pub use offline::{
     CHALLENGE_ENVELOPE_PREFIX, DEFAULT_OFFLINE_WINDOW_MINUTES, SIGNATURE_ENVELOPE_PREFIX,
 };
 pub use trust_anchor::{
-    parse_trust_anchor_file, trust_anchor_approvers, TrustAnchorFile, TrustAnchorPurpose,
-    WebAuthnExpectation, TRUST_ANCHOR_FILE_TYPE,
+    parse_trust_anchor_file, trust_anchor_approvers, trust_anchor_enrolled_device_keys,
+    TrustAnchorFile, TrustAnchorPurpose, WebAuthnExpectation, TRUST_ANCHOR_FILE_TYPE,
 };
 pub use trust_bundle::{
-    approver_anchor, check_trust_bundle_freshness, load_trust_bundle, requirement_for,
-    save_trust_bundle, verify_trust_bundle, BundleAnchorPurpose, BundleApprover, BundlePolicy,
-    ResolvedRequirement, TrustBundle, TrustBundleFiles, UnmatchedActionPolicy,
-    DIV_TRUST_BUNDLE_TYPE, MAX_TRUST_BUNDLE_AGE_DAYS,
+    approver_anchor, approver_anchor_excluding, check_trust_bundle_freshness, load_trust_bundle,
+    requirement_for, requirement_for_optional_requester, requirement_for_requester,
+    save_trust_bundle, try_approver_anchor, try_approver_anchor_excluding, verify_trust_bundle,
+    BundleAnchorPurpose, BundleApprover, BundlePolicy, ResolvedRequirement, TrustBundle,
+    TrustBundleFiles, UnmatchedActionPolicy, DIV_TRUST_BUNDLE_TYPE, MALFORMED_CONTROLLER_KEY_FACTS,
+    MAX_TRUST_BUNDLE_AGE_DAYS, OFFLINE_INTENT_ANCHOR_UNRESTRICTED,
 };
 
 // Re-export the offline verifier so SDK consumers can check receipts in-process.
@@ -557,7 +560,11 @@ impl<T: Transport> Client<T> {
 
     /// DEWP §4.7: report that the consumed action was sent and how long evidence may take. Call after
     /// `consume` succeeded. Idempotent for the same window; never affects the approval.
-    pub fn report_dispatched(&mut self, nonce: &str, evidence_within_seconds: u32) -> Result<Value, String> {
+    pub fn report_dispatched(
+        &mut self,
+        nonce: &str,
+        evidence_within_seconds: u32,
+    ) -> Result<Value, String> {
         let path = format!("/authorize/{}/dispatched", urlencode(nonce));
         let body = json!({ "evidenceWithinSeconds": evidence_within_seconds });
         let res = self.do_json("POST", &path, Some(&body))?;
@@ -566,7 +573,12 @@ impl<T: Transport> Client<T> {
 
     /// DEWP §4.7: relay a statement an evidence source signed. Accepted only from a source the tenant
     /// registered; this service relays it and cannot author one.
-    pub fn submit_evidence(&mut self, nonce: &str, statement: &str, signature: &str) -> Result<Value, String> {
+    pub fn submit_evidence(
+        &mut self,
+        nonce: &str,
+        statement: &str,
+        signature: &str,
+    ) -> Result<Value, String> {
         let path = format!("/authorize/{}/evidence", urlencode(nonce));
         let body = json!({ "statement": statement, "signature": signature });
         let res = self.do_json("POST", &path, Some(&body))?;
@@ -1832,8 +1844,16 @@ mod tests {
     #[test]
     fn execution_evidence_routes() {
         let transport = MockTransport::new()
-            .on("POST", "/authorize/n%201/dispatched", vec![(200, r#"{"ok":true,"auditSeq":"9"}"#)])
-            .on("POST", "/authorize/n%201/evidence", vec![(200, r#"{"ok":true,"counted":true}"#)]);
+            .on(
+                "POST",
+                "/authorize/n%201/dispatched",
+                vec![(200, r#"{"ok":true,"auditSeq":"9"}"#)],
+            )
+            .on(
+                "POST",
+                "/authorize/n%201/evidence",
+                vec![(200, r#"{"ok":true,"counted":true}"#)],
+            );
         let mut client = Client::with_transport(
             ClientOptions {
                 gateway_url: "https://gw.example".into(),
@@ -1843,8 +1863,14 @@ mod tests {
             transport,
         )
         .unwrap();
-        assert_eq!(client.report_dispatched("n 1", 600).unwrap()["auditSeq"], "9");
-        assert_eq!(client.submit_evidence("n 1", "{}", "c2ln").unwrap()["counted"], true);
+        assert_eq!(
+            client.report_dispatched("n 1", 600).unwrap()["auditSeq"],
+            "9"
+        );
+        assert_eq!(
+            client.submit_evidence("n 1", "{}", "c2ln").unwrap()["counted"],
+            true
+        );
     }
 
     // DIV §3 Invariant 5: an approval that names no target binds no execution environment, and the

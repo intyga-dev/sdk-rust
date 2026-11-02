@@ -66,6 +66,9 @@ let expected = Expected {
     requirement: None,
     // The expected tenant comes from this relying party's own configuration.
     tenant_id: Some(std::env::var("INTYGA_TENANT_ID")?),
+    // Only consulted when the signed policy requires an enrolled approver device (DIV §4.3.2):
+    // then pass your own enrolled device keys, e.g. `trust_anchor_enrolled_device_keys(&file)`.
+    enrolled_device_keys: None,
 };
 // REQUIRED for passkey receipts (the normal flow): the approval console's exact origin and RP ID,
 // from the trust-anchor file exported in the console (its `webauthn` block).
@@ -122,7 +125,9 @@ let result = guarded(serde_json::json!({"cluster": "prod-db-1"}))?;
 Supply `trusted_approver_anchor`, `queue_dispatch_retry` and `restart_database` from your application.
 Use DID trust for a quorum of distinct people. Pass `tenant_id` from your trust anchor or other
 independently trusted configuration; DIV v2 receipts are refused without it, and it is never
-inferred from the receipt. `ApprovalGuard::call(&mut client, &params, tool)` is
+inferred from the receipt. If the approval rule requires an enrolled approver device (DIV §4.3.2),
+set `options.enrolled_device_keys = Some(trust_anchor_enrolled_device_keys(&anchor_file))` from your
+own trust anchor; such receipts are refused without it. `ApprovalGuard::call(&mut client, &params, tool)` is
 also available when you retain the client. A refusal returns `ApprovalGuardError` before execution;
 the `Tool(E)` variant retains the callback's original error. Optional dispatch reporting runs after
 success, error, or a panic under `panic=unwind`. Reporting and diagnostic failures cannot replace the
@@ -171,17 +176,28 @@ client.reconcile_offline_approvals("/etc/myservice/intyga", None)?;
 ```
 
 - **Trust bundle:** `save_trust_bundle`, `load_trust_bundle`, `verify_trust_bundle`,
-  `check_trust_bundle_freshness`, `approver_anchor`, `requirement_for`.
+  `check_trust_bundle_freshness`, `try_approver_anchor` / `try_approver_anchor_excluding`
+  (`approver_anchor` / `approver_anchor_excluding` fail closed instead of erroring),
+  `requirement_for_requester` (`requirement_for` refuses a four-eyes rule, which needs a requester).
 - **Ceremony:** `create_offline_challenge`, `decode_challenge_envelope`, `sign_challenge_envelope`
   (the approver's side), `encode_signature_envelope` / `decode_signature_envelope`,
   `assemble_offline_receipt`.
 - **Running it yourself:** `use_offline_approval`, `FileRedemptionStore` (single use),
   `pending_approvals`, `clear_pending_approval`.
 - **Trust-anchor files:** `parse_trust_anchor_file(text, TrustAnchorPurpose::Online | Offline)`,
-  `trust_anchor_approvers`.
+  `trust_anchor_approvers`, `trust_anchor_enrolled_device_keys` (an online anchor's optional
+  `enrolledDeviceKeys`, each of which must also be pinned under an approver, for
+  `Expected::enrolled_device_keys`).
 
-`approver_anchor` requires `Some(eligible_dids)` for `BundleAnchorPurpose::OfflineIntent`; `None`
-returns an empty anchor. `Ordinary` retains `None` as an intentional unrestricted anchor.
+A bundle rule with `requireEnrolledDevice: true` (trust bundle `v: 2`, DIV §5a.4) resolves with
+`require_enrolled_device: Some(true)`, but `create_offline_challenge` refuses it: an offline signing
+key is never an enrolled approver device key (DIV §5a.3).
+
+`try_approver_anchor` requires `Some(eligible_dids)` for `BundleAnchorPurpose::OfflineIntent` and
+returns `Err("offline-intent anchors require an explicit eligible DID restriction")` otherwise;
+malformed signed `controllerKeys` return `Err("Malformed controller key facts")`. The legacy
+`approver_anchor` returns an empty anchor in both cases. `Ordinary` retains `None` as an
+intentional unrestricted anchor.
 
 The on-disk layout (`trust-bundle.jws`, `gateway-key.jwk.json`, `.redeemed/`, `.pending/`) is shared
 with the other INTYGA SDKs, so tools in different languages can use one directory.

@@ -145,8 +145,19 @@ pub fn lost_approval_constraints(
     if other.requester_cannot_approve && !selected.requester_cannot_approve {
         lost.push("requesterCannotApprove");
     }
+    if other.excluded_signer_dids.as_ref().is_some_and(|required| {
+        selected
+            .excluded_signer_dids
+            .as_ref()
+            .is_none_or(|signed| required.iter().any(|did| !signed.contains(did)))
+    }) {
+        lost.push("excludedSignerDids");
+    }
     if other.require_attested_requester && !selected.require_attested_requester {
         lost.push("requireAttestedRequester");
+    }
+    if other.requires_enrolled_device() && !selected.requires_enrolled_device() {
+        lost.push("requireEnrolledDevice");
     }
     for (field, a, b) in [
         (
@@ -193,6 +204,8 @@ pub fn lost_approval_constraints(
         && (window_key(selected) != window_key(other)
             || selected.required_approvals != other.required_approvals
             || selected.require_hardware_key != other.require_hardware_key
+            // Absent is false, as in the reference.
+            || selected.requires_enrolled_device() != other.requires_enrolled_device()
             || selected.requester_cannot_approve != other.requester_cannot_approve
             || selected.require_attested_requester != other.require_attested_requester
             || !same_set(a, b)
@@ -260,5 +273,46 @@ mod tests {
             assert!(!valid_approval_action_id(bad), "{bad}");
         }
         assert!(valid_approval_action_id(&"a".repeat(200)));
+    }
+
+    fn rule(pattern: &str, extra: serde_json::Value) -> BundlePolicy {
+        let mut value = serde_json::json!({
+            "signerClass": "human", "requiredApprovals": 1, "requireHardwareKey": false,
+            "allowedAaguids": [], "requesterCannotApprove": false,
+            "requireAttestedRequester": false, "allowedIssuers": [], "escalationApproverDids": [],
+            "escalateAfterSeconds": null, "autoApproveRequesterDid": null,
+            "autoApproveDayOfWeek": null, "autoApproveWindowStart": null,
+            "autoApproveWindowEnd": null, "actionPattern": pattern,
+            "approverDids": ["did:intyga:alice"]
+        });
+        value
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        serde_json::from_value(value).unwrap()
+    }
+
+    /// DIV §4.3.2: `requireEnrolledDevice` is a constraint a rule may not drop from the baseline,
+    /// and part of the auto-approval equality (absent is false), as in the reference.
+    #[test]
+    fn enrolled_device_is_a_baseline_constraint() {
+        let device = serde_json::json!({ "requireEnrolledDevice": true });
+        let baseline = rule("*", device.clone());
+        assert_eq!(
+            lost_approval_constraints(&rule("db.restart", serde_json::json!({})), &baseline),
+            vec!["requireEnrolledDevice"]
+        );
+        assert!(
+            lost_approval_constraints(&rule("db.restart", device.clone()), &baseline).is_empty()
+        );
+        assert!(lost_approval_constraints(&baseline, &rule("*", serde_json::json!({}))).is_empty());
+        let auto = serde_json::json!({ "autoApproveRequesterDid": "did:intyga:svc" });
+        let mut auto_device = auto.clone();
+        auto_device["requireEnrolledDevice"] = serde_json::json!(true);
+        assert_eq!(
+            lost_approval_constraints(&rule("a", auto.clone()), &rule("*", auto_device)),
+            vec!["requireEnrolledDevice", "autoApproval"]
+        );
+        assert!(lost_approval_constraints(&rule("a", auto.clone()), &rule("*", auto)).is_empty());
     }
 }
