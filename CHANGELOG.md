@@ -3,6 +3,11 @@
 All notable changes to `intyga-sdk` (Rust) are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow [SemVer](https://semver.org/).
 
+## [2.3.1]
+
+- Depends on `intyga-verify` 2.4.0 (millisecond-precise authority and platform bounds; malformed
+  witnesses refused). No change to this crate's own code.
+
 ## [2.3.0]
 
 - DIV §4.3.2 "Enrolled approver devices" on the offline-approval surface (targets DIV 1.3.0), pinned
