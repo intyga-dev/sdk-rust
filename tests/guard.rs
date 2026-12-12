@@ -362,6 +362,7 @@ fn enrolled_device_receipt_needs_the_rp_owned_device_keys() {
         signer_class: "human".into(),
         excluded_signer_dids: None,
         require_enrolled_device: Some(true),
+        require_post_quantum: None,
     };
     let payload = intyga_verify::canonical_intent_payload(
         target,

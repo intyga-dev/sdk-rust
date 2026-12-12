@@ -18,6 +18,11 @@ This crate **bundles the offline verifier**, re-exporting it, so you can request
 cargo add intyga-sdk
 ```
 
+The optional `pq` feature (ADR 032; adds `aws-lc-rs`, which needs a C compiler) verifies
+`ES256+ML-DSA-65` dual witnesses and a trust bundle's ML-DSA-65 `pqSignature`, and signs with dual
+offline keys. Without it those are refused as unsupported, and the default dependency set is
+unchanged.
+
 ## Require a human approval before a high-risk action
 
 ```rust
@@ -91,6 +96,29 @@ if !c.ok {
     return Err("could not consume the approval".into());
 }
 ```
+
+A refused redemption is an `Err(GatewayError)`. The gateway answers `409`, and `refusal` carries the
+closed code from its `x-intyga-refusal` response header when there is one: `Some("already_used")`,
+`Some("action_mismatch")`, `Some("withdrawn")` and the rest of `AUTHORIZATION_REFUSALS`. A code
+outside that list, a repeated header or no header is `None`, and it is still a refusal. `status` is
+the HTTP status and `message` (also `Display`) the full error text; the error converts into a
+`String`, so `?` works in a function returning `Result<_, String>`. A custom `Transport` exposes the
+header by overriding `request_with_headers`; one that implements only `request` keeps working and
+always reports `None`.
+
+If your own pre-execution check says no after the person has signed, take the approval back rather
+than leaving it redeemable until it expires:
+
+```rust
+client.withdraw(&nonce, "execution_refused")?; // or "not_needed", "superseded" (WITHDRAW_REASONS)
+```
+
+A `PENDING` or `APPROVED` challenge becomes `WITHDRAWN` (`ApprovalStatus::Withdrawn`: terminal, and
+not authorized), the gateway refuses any later `consume` with `withdrawn`, and the ledger records
+that the requester stood down and why. It records what the requester said; it is not the approver
+changing their mind. A receipt already fetched still verifies offline until its signed expiry, so a
+relying party that verifies offline keeps its own used-nonce record. `withdraw` is idempotent, and a
+reason outside `WITHDRAW_REASONS` is refused locally, before any request.
 
 `Client::new` and `Client::with_transport` return an error unless `gateway_url` is `https://`; plain `http://` is accepted only for a loopback host (`localhost`, `127.0.0.0/8`, `::1`) for local development, and the built-in transport never follows redirects.
 

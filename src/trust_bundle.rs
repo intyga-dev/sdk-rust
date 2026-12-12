@@ -36,6 +36,21 @@ pub const MAX_TRUST_BUNDLE_AGE_DAYS: i64 = 30;
 const DAY_MS: i64 = 86_400_000;
 const BUNDLE_FILE: &str = "trust-bundle.jws";
 const KEY_FILE: &str = "gateway-key.jwk.json";
+const PQ_BUNDLE_FILE: &str = "trust-bundle-pq.jws";
+const PQ_KEY_FILE: &str = "gateway-pq-key.jwk.json";
+
+/// ADR 032 / DIV §5a.4 refusal texts for the `pqSignature` co-signature. Identical in every SDK.
+pub const PQ_KEY_MALFORMED_REASON: &str = "pinned gateway ML-DSA-65 key must be a public JWK with kty \"AKP\", alg \"ML-DSA-65\" and a 1952-byte pub";
+pub const PQ_UNSUPPORTED_REASON: &str =
+    "a gateway ML-DSA-65 key is pinned, but this runtime has no ML-DSA-65 support — refusing the bundle";
+pub const PQ_SIGNATURE_MISSING_REASON: &str =
+    "trust bundle has no pqSignature, but a gateway ML-DSA-65 key is pinned";
+pub const PQ_SIGNATURE_MALFORMED_REASON: &str = "trust bundle pqSignature is not a compact JWS";
+pub const PQ_SIGNATURE_HEADER_REASON: &str = "trust bundle pqSignature header is not a JSON object";
+pub const PQ_SIGNATURE_PAYLOAD_REASON: &str =
+    "trust bundle pqSignature covers a different payload than the RS256 signature";
+pub const PQ_SIGNATURE_INVALID_REASON: &str =
+    "trust bundle pqSignature does not verify against the pinned gateway ML-DSA-65 key";
 
 /// One approver and every public key bound to them at export time.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -94,6 +109,15 @@ pub struct BundlePolicy {
         deserialize_with = "present_value_is_true_or_malformed"
     )]
     pub require_enrolled_device: Option<bool>,
+    /// ADR 032 / DIV §5a.4: only in a version 3 bundle, only as `true`, never with a hardware
+    /// requirement. No offline challenge can be created under it (an offline approval cannot require
+    /// a post-quantum witness). Binds like `require_enrolled_device`.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present_value_is_true_or_malformed"
+    )]
+    pub require_post_quantum: Option<bool>,
     pub require_attested_requester: bool,
     pub allowed_issuers: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -119,6 +143,11 @@ impl BundlePolicy {
     /// Whether this rule demands an enrolled approver device (DIV §4.3.2). Absent is false.
     pub fn requires_enrolled_device(&self) -> bool {
         self.require_enrolled_device == Some(true)
+    }
+
+    /// Whether this rule demands a post-quantum witness (ADR 032). Absent is false.
+    pub fn requires_post_quantum(&self) -> bool {
+        self.require_post_quantum == Some(true)
     }
 }
 
@@ -165,12 +194,28 @@ pub struct TrustBundle {
 
 /// What [`save_trust_bundle`] writes and [`load_trust_bundle`] reads: the bundle JWS plus the key it
 /// must be verified against.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct TrustBundleFiles {
     /// Compact JWS produced by the gateway.
     pub jws: String,
     /// The gateway public key, as a JWK, PINNED when the bundle was exported.
     pub gateway_jwk: Value,
+    /// Optional ML-DSA-65 co-signature (`pqSignature`, a compact JWS over the same payload; ADR 032).
+    pub pq_signature: Option<String>,
+    /// Optional pinned gateway ML-DSA-65 key (JWK `kty: "AKP"`). When saved, loading REQUIRES and
+    /// verifies `pq_signature` in addition to RS256.
+    pub gateway_pq_jwk: Option<Value>,
+}
+
+/// The post-quantum half of trust-bundle verification (ADR 032 decision 5). With
+/// `gateway_pq_jwk` set the co-signature is REQUIRED and verified after RS256; without it,
+/// `pq_signature` is ignored and behaviour is unchanged.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct TrustBundlePqPin<'a> {
+    /// A PINNED gateway ML-DSA-65 key (AKP JWK).
+    pub gateway_pq_jwk: Option<&'a Value>,
+    /// The bundle's ML-DSA-65 co-signature, when exported.
+    pub pq_signature: Option<&'a str>,
 }
 
 /// What a bundle anchor will verify.
@@ -261,6 +306,81 @@ fn rs256_verifies(key: rsa::RsaPublicKey, signing_input: &[u8], signature: &[u8]
         .is_ok()
 }
 
+/// The pinned AKP JWK as the raw 1952-byte ML-DSA-65 public key, or `None` when it is not exactly
+/// that shape: `kty` "AKP", `alg` "ML-DSA-65", `pub` unpadded base64url of 1952 bytes, and no `priv`
+/// (a private key in the pinned file is a provisioning error, never a key to verify with).
+fn pq_key_from_jwk(jwk: &Value) -> Option<Vec<u8>> {
+    let k = jwk.as_object()?;
+    if k.get("kty").and_then(Value::as_str) != Some("AKP")
+        || k.get("alg").and_then(Value::as_str) != Some("ML-DSA-65")
+        || k.contains_key("priv")
+    {
+        return None;
+    }
+    let public = k.get("pub")?.as_str()?;
+    if public.is_empty()
+        || !public
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
+    {
+        return None;
+    }
+    use base64::Engine as _;
+    let raw = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(public)
+        .ok()?;
+    (raw.len() == intyga_verify::dual::ML_DSA_65_PUBLIC_KEY_LENGTH
+        && base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&raw) == public)
+        .then_some(raw)
+}
+
+/// DIV §5a.4 / ADR 032 decision 5: the ML-DSA-65 co-signature, checked only after RS256 verified.
+/// Header `alg` exactly `ML-DSA-65` (`kid` informational, never selects a key); payload segment
+/// byte-identical to the RS256 JWS's; pure ML-DSA-65, empty context, over the co-signature's own JWS
+/// signing input (RFC 9964). The reference's order: support, key, presence, compact form, header,
+/// alg, payload, signature.
+fn pq_signature_problem(
+    pq_signature: Option<&str>,
+    gateway_pq_jwk: &Value,
+    payload_b64: &str,
+) -> Option<String> {
+    if !intyga_verify::dual::ml_dsa_supported() {
+        return Some(PQ_UNSUPPORTED_REASON.into());
+    }
+    let Some(key) = pq_key_from_jwk(gateway_pq_jwk) else {
+        return Some(PQ_KEY_MALFORMED_REASON.into());
+    };
+    let Some(pq_signature) = pq_signature.filter(|s| !s.is_empty()) else {
+        return Some(PQ_SIGNATURE_MISSING_REASON.into());
+    };
+    let parts: Vec<&str> = js_trim(pq_signature).split('.').collect();
+    let [header_b64, pq_payload_b64, sig_b64] = parts[..] else {
+        return Some(PQ_SIGNATURE_MALFORMED_REASON.into());
+    };
+    let header: Option<Value> = b64url_decode_strict(header_b64)
+        .and_then(|b| serde_json::from_str(&String::from_utf8_lossy(&b)).ok());
+    let Some(header) = header.as_ref().and_then(Value::as_object) else {
+        return Some(PQ_SIGNATURE_HEADER_REASON.into());
+    };
+    match header.get("alg") {
+        Some(Value::String(alg)) if alg == "ML-DSA-65" => {}
+        Some(Value::String(alg)) => {
+            return Some(format!(
+                "trust bundle pqSignature alg must be ML-DSA-65, got {alg}"
+            ))
+        }
+        _ => return Some("trust bundle pqSignature alg must be ML-DSA-65, got (none)".into()),
+    }
+    if pq_payload_b64 != payload_b64 {
+        return Some(PQ_SIGNATURE_PAYLOAD_REASON.into());
+    }
+    let signing_input = format!("{header_b64}.{pq_payload_b64}");
+    let verified = b64url_decode_strict(sig_b64).is_some_and(|signature| {
+        intyga_verify::dual::verify_ml_dsa_65(&key, signing_input.as_bytes(), &signature)
+    });
+    (!verified).then(|| PQ_SIGNATURE_INVALID_REASON.into())
+}
+
 fn non_empty_strings(v: Option<&Value>) -> bool {
     v.and_then(Value::as_array)
         .is_some_and(|a| a.iter().all(|s| s.as_str().is_some_and(|s| !s.is_empty())))
@@ -289,11 +409,23 @@ fn valid_bundle_policy_value(value: &Value, version: Option<f64>) -> bool {
     if p.get("signerClass").and_then(Value::as_str) != Some("human") {
         return false;
     }
-    // DIV §5a.4: version 2 admits `requireEnrolledDevice: true` and nothing else under that key; a
-    // version 1 bundle never carries it, so an older reader cannot meet it read as weaker.
-    if p.get("requireEnrolledDevice")
-        .is_some_and(|device| version != Some(2.0) || device != &Value::Bool(true))
-    {
+    // DIV §5a.4: versions 2 and 3 admit `requireEnrolledDevice: true` and nothing else under that
+    // key; a version 1 bundle never carries it, so an older reader cannot meet it read as weaker.
+    if p.get("requireEnrolledDevice").is_some_and(|device| {
+        !matches!(version, Some(v) if v == 2.0 || v == 3.0) || device != &Value::Bool(true)
+    }) {
+        return false;
+    }
+    // ADR 032: version 3 only, only `true`, and never with a hardware requirement no dual witness
+    // meets.
+    if p.get("requirePostQuantum").is_some_and(|pq| {
+        version != Some(3.0)
+            || pq != &Value::Bool(true)
+            || p.get("requireHardwareKey") == Some(&Value::Bool(true))
+            || p.get("allowedAaguids")
+                .and_then(Value::as_array)
+                .is_some_and(|a| !a.is_empty())
+    }) {
         return false;
     }
     if !p
@@ -366,7 +498,10 @@ fn valid_bundle_policy(p: &BundlePolicy, version: i64) -> bool {
     let strings_ok = |v: &[String]| v.iter().all(|s| !s.is_empty());
     p.signer_class == "human"
         && p.require_enrolled_device
-            .is_none_or(|device| version == 2 && device)
+            .is_none_or(|device| (version == 2 || version == 3) && device)
+        && p.require_post_quantum.is_none_or(|pq| {
+            version == 3 && pq && !p.require_hardware_key && p.allowed_aaguids.is_empty()
+        })
         && !js_blank(&p.action_pattern)
         && (1..=MAX_SAFE_INTEGER).contains(&p.required_approvals)
         && strings_ok(&p.approver_dids)
@@ -435,6 +570,17 @@ pub fn verify_trust_bundle(
     gateway_jwk: &Value,
     as_of: Option<SystemTime>,
 ) -> Result<TrustBundle, String> {
+    verify_trust_bundle_with_pq(jws, gateway_jwk, as_of, TrustBundlePqPin::default())
+}
+
+/// [`verify_trust_bundle`] with the ADR 032 ML-DSA-65 co-signature: when `pq.gateway_pq_jwk` is
+/// set, `pq.pq_signature` is required and verified right after RS256, before the payload is read.
+pub fn verify_trust_bundle_with_pq(
+    jws: &str,
+    gateway_jwk: &Value,
+    as_of: Option<SystemTime>,
+    pq: TrustBundlePqPin<'_>,
+) -> Result<TrustBundle, String> {
     let parts: Vec<&str> = jws.split('.').collect();
     let [header_b64, payload_b64, sig_b64] = parts[..] else {
         return Err("trust bundle is not a compact JWS".into());
@@ -471,6 +617,12 @@ pub fn verify_trust_bundle(
     if !verified {
         return Err("trust bundle signature does not verify against the pinned gateway key".into());
     }
+    // ADR 032: with a pinned ML-DSA-65 key the co-signature is required, after RS256 has passed.
+    if let Some(pq_jwk) = pq.gateway_pq_jwk {
+        if let Some(problem) = pq_signature_problem(pq.pq_signature, pq_jwk, payload_b64) {
+            return Err(problem);
+        }
+    }
 
     let payload: Value = b64url_decode_strict(payload_b64)
         .and_then(|b| serde_json::from_str(&String::from_utf8_lossy(&b)).ok())
@@ -478,20 +630,27 @@ pub fn verify_trust_bundle(
     let Some(raw) = payload.as_object() else {
         return Err("invalid trust bundle payload".into());
     };
-    // DIV §5a.4: version 2 exists only to carry requireEnrolledDevice, so a version 2 bundle with no
-    // such entry is an unsupported version — one policy has one form, and the refusal (and its order)
-    // stays exactly what a version 1 reader reports for any unknown version.
+    // DIV §5a.4: version 2 exists only to carry requireEnrolledDevice and version 3 only to carry
+    // requirePostQuantum, so a version 2 bundle with no device entry (or with a post-quantum entry)
+    // and a version 3 bundle with no post-quantum entry are unsupported versions — one policy has one
+    // form, and the refusal (and its order) stays exactly what a version 1 reader reports for any
+    // unknown one.
     let version = raw.get("v").and_then(Value::as_f64);
-    let device_rule = raw
-        .get("policy")
-        .and_then(Value::as_array)
-        .is_some_and(|rules| {
-            rules
-                .iter()
-                .any(|rule| rule.get("requireEnrolledDevice") == Some(&Value::Bool(true)))
-        });
+    let any_rule = |field: &str| {
+        raw.get("policy")
+            .and_then(Value::as_array)
+            .is_some_and(|rules| {
+                rules
+                    .iter()
+                    .any(|rule| rule.get(field) == Some(&Value::Bool(true)))
+            })
+    };
+    let device_rule = any_rule("requireEnrolledDevice");
+    let pq_rule = any_rule("requirePostQuantum");
     if raw.get("type").and_then(Value::as_str) != Some(DIV_TRUST_BUNDLE_TYPE)
-        || (version != Some(1.0) && !(version == Some(2.0) && device_rule))
+        || (version != Some(1.0)
+            && !(version == Some(2.0) && device_rule && !pq_rule)
+            && !(version == Some(3.0) && pq_rule))
     {
         return Err("unsupported trust bundle type or version".into());
     }
@@ -526,15 +685,23 @@ pub fn verify_trust_bundle(
         return Err("invalid bundle approver keys".into());
     }
     // A key listed as both ordinary and offline-only would undo the split the second list exists for.
-    let ordinary: Vec<&Value> = approvers
+    // Compared by alias identity (ADR 032): a dual key and its P-256 component, or two dual keys
+    // sharing one, are the same key here, as are two encodings of one P-256 key.
+    let ordinary: Vec<Vec<u8>> = approvers
         .iter()
         .filter_map(|a| a.get("publicKeys").and_then(Value::as_array))
         .flatten()
+        .filter_map(Value::as_str)
+        .map(intyga_verify::signing_key_alias_identity)
         .collect();
     if approvers.iter().any(|a| {
         a.get("offlinePublicKeys")
             .and_then(Value::as_array)
-            .is_some_and(|keys| keys.iter().any(|k| ordinary.contains(&k)))
+            .is_some_and(|keys| {
+                keys.iter()
+                    .filter_map(Value::as_str)
+                    .any(|k| ordinary.contains(&intyga_verify::signing_key_alias_identity(k)))
+            })
     }) {
         return Err("trust bundle lists an offline signing key as an ordinary key".into());
     }
@@ -631,7 +798,15 @@ pub fn save_trust_bundle(dir: impl AsRef<Path>, files: &TrustBundleFiles) -> Res
     ensure_private_dir(dir)?;
     write_private_file(&dir.join(BUNDLE_FILE), files.jws.as_bytes())?;
     let jwk = serde_json::to_string_pretty(&files.gateway_jwk).map_err(|e| e.to_string())?;
-    write_private_file(&dir.join(KEY_FILE), format!("{jwk}\n").as_bytes())
+    write_private_file(&dir.join(KEY_FILE), format!("{jwk}\n").as_bytes())?;
+    if let Some(pq_signature) = &files.pq_signature {
+        write_private_file(&dir.join(PQ_BUNDLE_FILE), pq_signature.as_bytes())?;
+    }
+    if let Some(pq_jwk) = &files.gateway_pq_jwk {
+        let pq_jwk = serde_json::to_string_pretty(pq_jwk).map_err(|e| e.to_string())?;
+        write_private_file(&dir.join(PQ_KEY_FILE), format!("{pq_jwk}\n").as_bytes())?;
+    }
+    Ok(())
 }
 
 /// Load and verify the bundle in `dir`.
@@ -643,6 +818,22 @@ pub fn load_trust_bundle(
     as_of: Option<SystemTime>,
 ) -> Result<TrustBundle, String> {
     let dir = dir.as_ref();
+    // ADR 032: a pinned ML-DSA-65 key file makes the co-signature mandatory; the co-signature file
+    // alone (no pinned key) is ignored.
+    let pq_key_path = dir.join(PQ_KEY_FILE);
+    let mut gateway_pq_jwk: Option<Value> = None;
+    let mut pq_signature: Option<String> = None;
+    if pq_key_path.exists() {
+        gateway_pq_jwk = Some(
+            std::fs::read_to_string(&pq_key_path)
+                .ok()
+                .and_then(|text| serde_json::from_str(&text).ok())
+                .ok_or(PQ_KEY_MALFORMED_REASON)?,
+        );
+        pq_signature = std::fs::read_to_string(dir.join(PQ_BUNDLE_FILE))
+            .ok()
+            .map(|text| js_trim(&text).to_string());
+    }
     let bundle_path = dir.join(BUNDLE_FILE);
     let key_path = dir.join(KEY_FILE);
     let jws = std::fs::read_to_string(&bundle_path).map_err(|_| {
@@ -655,7 +846,15 @@ pub fn load_trust_bundle(
         .ok()
         .and_then(|text| serde_json::from_str(&text).ok())
         .ok_or_else(|| format!("no pinned gateway key at {}", key_path.display()))?;
-    verify_trust_bundle(js_trim(&jws), &jwk, as_of)
+    verify_trust_bundle_with_pq(
+        js_trim(&jws),
+        &jwk,
+        as_of,
+        TrustBundlePqPin {
+            gateway_pq_jwk: gateway_pq_jwk.as_ref(),
+            pq_signature: pq_signature.as_deref(),
+        },
+    )
 }
 
 /// Why [`try_approver_anchor`] / [`try_approver_anchor_excluding`] refused to build an anchor.
@@ -807,7 +1006,7 @@ fn select_requirement(
     action_type: &str,
     display: &str,
 ) -> Option<ResolvedRequirement> {
-    if !(bundle.v == 1 || bundle.v == 2)
+    if !(bundle.v == 1 || bundle.v == 2 || bundle.v == 3)
         || bundle.bundle_type != DIV_TRUST_BUNDLE_TYPE
         || !bundle
             .policy
@@ -858,6 +1057,7 @@ fn select_requirement(
             // Carried, never dropped: the offline ceremony refuses it explicitly (DIV §5a.3 step 4)
             // and a relying party's step-3d floor built from this requirement keeps demanding it.
             require_enrolled_device: winner.requires_enrolled_device().then_some(true),
+            require_post_quantum: winner.requires_post_quantum().then_some(true),
         },
         approver_dids: winner.approver_dids.clone(),
     })

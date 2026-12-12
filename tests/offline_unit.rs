@@ -174,12 +174,11 @@ fn four_eyes_challenges_bind_the_requesters_current_controllers() {
         .requirement
         .excluded_signer_dids
         .expect("four-eyes exclusions must be signed");
-    for did in ["did:example:controller"] {
-        assert!(
-            excluded.iter().any(|candidate| candidate == did),
-            "{excluded:?}"
-        );
-    }
+    let did = "did:example:controller";
+    assert!(
+        excluded.iter().any(|candidate| candidate == did),
+        "{excluded:?}"
+    );
 }
 
 #[test]
@@ -290,6 +289,7 @@ fn a_saved_bundle_loads_and_is_private() {
         &TrustBundleFiles {
             jws: str_of(&v()["bundleJws"]).into(),
             gateway_jwk: v()["gatewayJwk"].clone(),
+            ..Default::default()
         },
     )
     .unwrap();
@@ -307,6 +307,7 @@ fn a_saved_bundle_loads_and_is_private() {
         &TrustBundleFiles {
             jws: str_of(&v()["bundleJws"]).into(),
             gateway_jwk: v()["gatewayJwk"].clone(),
+            ..Default::default()
         },
     )
     .unwrap();
@@ -836,6 +837,7 @@ fn delegation_receipt(nonce: &str) -> Value {
         signer_class: "human".into(),
         excluded_signer_dids: None,
         require_enrolled_device: None,
+        require_post_quantum: None,
     };
     let payload = intyga_verify::canonical_delegation_payload_with_tenant(
         &action.target,
@@ -924,6 +926,8 @@ fn a_human_answer_is_never_routed_offline() {
     for (status, expected) in [
         ("DENIED", ApprovalStatus::Denied),
         ("EXPIRED", ApprovalStatus::Expired),
+        // The requester's own withdrawal is an answer too: the gateway was reached.
+        ("WITHDRAWN", ApprovalStatus::Withdrawn),
     ] {
         let dir = bundle_dir("answered");
         let asked = Cell::new(0);

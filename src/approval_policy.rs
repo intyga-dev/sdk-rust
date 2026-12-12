@@ -159,6 +159,10 @@ pub fn lost_approval_constraints(
     if other.requires_enrolled_device() && !selected.requires_enrolled_device() {
         lost.push("requireEnrolledDevice");
     }
+    // ADR 032: likewise a constraint a rule may not drop from the baseline.
+    if other.requires_post_quantum() && !selected.requires_post_quantum() {
+        lost.push("requirePostQuantum");
+    }
     for (field, a, b) in [
         (
             "allowedAaguids",
@@ -206,6 +210,7 @@ pub fn lost_approval_constraints(
             || selected.require_hardware_key != other.require_hardware_key
             // Absent is false, as in the reference.
             || selected.requires_enrolled_device() != other.requires_enrolled_device()
+            || selected.requires_post_quantum() != other.requires_post_quantum()
             || selected.requester_cannot_approve != other.requester_cannot_approve
             || selected.require_attested_requester != other.require_attested_requester
             || !same_set(a, b)
@@ -314,5 +319,24 @@ mod tests {
             vec!["requireEnrolledDevice", "autoApproval"]
         );
         assert!(lost_approval_constraints(&rule("a", auto.clone()), &rule("*", auto)).is_empty());
+    }
+
+    /// ADR 032: `requirePostQuantum` is the same kind of constraint.
+    #[test]
+    fn post_quantum_is_a_baseline_constraint() {
+        let pq = serde_json::json!({ "requirePostQuantum": true });
+        let baseline = rule("*", pq.clone());
+        assert_eq!(
+            lost_approval_constraints(&rule("db.restart", serde_json::json!({})), &baseline),
+            vec!["requirePostQuantum"]
+        );
+        assert!(lost_approval_constraints(&rule("db.restart", pq.clone()), &baseline).is_empty());
+        let auto = serde_json::json!({ "autoApproveRequesterDid": "did:intyga:svc" });
+        let mut auto_pq = auto.clone();
+        auto_pq["requirePostQuantum"] = serde_json::json!(true);
+        assert_eq!(
+            lost_approval_constraints(&rule("a", auto), &rule("*", auto_pq)),
+            vec!["requirePostQuantum", "autoApproval"]
+        );
     }
 }

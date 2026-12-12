@@ -48,14 +48,18 @@ pub use guard::{
     DispatchReportError,
 };
 pub use intyga_verify::execution::{ExecutionEvidencePolicy, TrustedSourceKey};
+#[cfg(feature = "pq")]
+pub use offline::generate_dual_offline_key;
 pub use offline::{
     assemble_offline_receipt, clear_pending_approval, create_offline_challenge,
     decode_challenge_envelope, decode_signature_envelope, encode_signature_envelope, iso_timestamp,
-    parse_timestamp, pending_approvals, sign_challenge_envelope, use_offline_approval,
-    verification_code, ChallengeOptions, CollectSignatures, DecodedChallenge, FileRedemptionStore,
-    OfflineAction, OfflineApproval, OfflineApprovalOptions, OfflineChallenge, OfflineSigningKey,
-    PendingApproval, RedemptionStore, SignOptions, SignedChallenge, WarnSink,
-    CHALLENGE_ENVELOPE_PREFIX, DEFAULT_OFFLINE_WINDOW_MINUTES, SIGNATURE_ENVELOPE_PREFIX,
+    offline_signing_key_proof, offline_signing_key_proof_message, parse_timestamp,
+    pending_approvals, sign_challenge_envelope, sign_dual_payload, use_offline_approval,
+    verification_code, ChallengeOptions, CollectSignatures, DecodedChallenge, DualPrivateKey,
+    FileRedemptionStore, OfflineAction, OfflineApproval, OfflineApprovalOptions, OfflineChallenge,
+    OfflineSigningKey, OfflineSigningKeyProof, PendingApproval, RedemptionStore, SignOptions,
+    SignedChallenge, WarnSink, CHALLENGE_ENVELOPE_PREFIX, DEFAULT_OFFLINE_WINDOW_MINUTES,
+    DUAL_KEY_PEM_REASON, DUAL_KEY_UNSUPPORTED_REASON, SIGNATURE_ENVELOPE_PREFIX,
 };
 pub use trust_anchor::{
     parse_trust_anchor_file, trust_anchor_approvers, trust_anchor_enrolled_device_keys,
@@ -65,9 +69,12 @@ pub use trust_bundle::{
     approver_anchor, approver_anchor_excluding, check_trust_bundle_freshness, load_trust_bundle,
     requirement_for, requirement_for_optional_requester, requirement_for_requester,
     save_trust_bundle, try_approver_anchor, try_approver_anchor_excluding, verify_trust_bundle,
-    BundleAnchorPurpose, BundleApprover, BundlePolicy, ResolvedRequirement, TrustBundle,
-    TrustBundleFiles, UnmatchedActionPolicy, DIV_TRUST_BUNDLE_TYPE, MALFORMED_CONTROLLER_KEY_FACTS,
-    MAX_TRUST_BUNDLE_AGE_DAYS, OFFLINE_INTENT_ANCHOR_UNRESTRICTED,
+    verify_trust_bundle_with_pq, BundleAnchorPurpose, BundleApprover, BundlePolicy,
+    ResolvedRequirement, TrustBundle, TrustBundleFiles, TrustBundlePqPin, UnmatchedActionPolicy,
+    DIV_TRUST_BUNDLE_TYPE, MALFORMED_CONTROLLER_KEY_FACTS, MAX_TRUST_BUNDLE_AGE_DAYS,
+    OFFLINE_INTENT_ANCHOR_UNRESTRICTED, PQ_KEY_MALFORMED_REASON, PQ_SIGNATURE_HEADER_REASON,
+    PQ_SIGNATURE_INVALID_REASON, PQ_SIGNATURE_MALFORMED_REASON, PQ_SIGNATURE_MISSING_REASON,
+    PQ_SIGNATURE_PAYLOAD_REASON, PQ_UNSUPPORTED_REASON,
 };
 
 // Re-export the offline verifier so SDK consumers can check receipts in-process.
@@ -98,6 +105,10 @@ pub enum ApprovalStatus {
     Expired,
     #[serde(rename = "PENDING")]
     Pending,
+    /// The requester took the challenge back before it was redeemed ([`Client::withdraw`]).
+    /// Terminal, and like every status but `Approved` it does not authorize.
+    #[serde(rename = "WITHDRAWN")]
+    Withdrawn,
     /// An OFFLINE APPROVAL authorized this — real human signatures collected out of band at incident
     /// time because the gateway could not be reached (DIV §5a). Only
     /// [`Client::require_approval_with_offline`] returns it; the gateway never does.
@@ -250,6 +261,25 @@ pub trait Transport {
         headers: &[(&str, &str)],
         body: Option<&str>,
     ) -> Result<HttpResponse, TransportError>;
+
+    /// [`Transport::request`], plus the response headers as (name, value) pairs. The client's
+    /// authenticated calls go through this method, under the same rules as `request`.
+    ///
+    /// The default returns no headers, so a transport that implements only `request` keeps
+    /// compiling and working. What it loses is the `x-intyga-refusal` code on a refused
+    /// [`Client::consume`] or [`Client::withdraw`]: [`GatewayError::refusal`] is then always
+    /// `None`. Override it to pass the headers through as your HTTP library parsed them — names in
+    /// any case (the client matches them case-insensitively), one pair per header line.
+    fn request_with_headers(
+        &self,
+        method: &str,
+        url: &str,
+        headers: &[(&str, &str)],
+        body: Option<&str>,
+    ) -> Result<(HttpResponse, Vec<(String, String)>), TransportError> {
+        self.request(method, url, headers, body)
+            .map(|res| (res, Vec::new()))
+    }
 }
 
 /// Options for constructing a [`Client`].
@@ -297,9 +327,59 @@ pub struct ReconcileReport {
     pub reasons: Vec<String>,
 }
 
+/// Why the gateway refused a [`Client::consume`] or a [`Client::withdraw`]: the closed codes of the
+/// `x-intyga-refusal` response header, exposed as [`GatewayError::refusal`].
+///
+/// Mirrors `authorizationRefusal` in packages/mcp-schemas/src/index.ts (this crate cannot import
+/// it): change one, grep the other. All five SDKs carry the same list, pinned by
+/// `authorization-refusal-vectors.json`.
+pub const AUTHORIZATION_REFUSALS: &[&str] = &[
+    "unknown_nonce",
+    "not_redeemable",
+    "already_used",
+    "not_approved",
+    "withdrawn",
+    "tenant_mismatch",
+    "expired",
+    "not_signable",
+    "action_mismatch",
+    "standing_lost",
+    "discovery_stale",
+    "not_withdrawable",
+];
+
+/// Why a requester withdraws a challenge ([`Client::withdraw`]).
+///
+/// Mirrors `authorizationWithdrawReason` in packages/mcp-schemas/src/index.ts: change one, grep the
+/// other. All five SDKs carry the same list, pinned by `authorization-refusal-vectors.json`.
+pub const WITHDRAW_REASONS: &[&str] = &["not_needed", "execution_refused", "superseded"];
+
+/// The response header that names why a redemption or a withdrawal was refused.
+const REFUSAL_HEADER: &str = "x-intyga-refusal";
+
+/// The refusal code among a response's headers: the `x-intyga-refusal` value when it is exactly one
+/// of [`AUTHORIZATION_REFUSALS`] (case-sensitive), otherwise `None`. A code outside the list is
+/// treated as absent, so a caller only ever branches on a value this crate names. The header NAME
+/// is matched case-insensitively, as HTTP field names are; a header sent twice is not one code.
+fn refusal_code(headers: &[(String, String)]) -> Option<&'static str> {
+    let mut values = headers
+        .iter()
+        .filter(|(name, _)| name.eq_ignore_ascii_case(REFUSAL_HEADER))
+        .map(|(_, value)| value.as_str());
+    let value = values.next()?;
+    if values.next().is_some() {
+        return None;
+    }
+    AUTHORIZATION_REFUSALS
+        .iter()
+        .copied()
+        .find(|code| *code == value)
+}
+
 /// Why a gateway call failed — the distinction the offline fallback turns on.
 ///
-/// Every public method still returns `Result<_, String>`; this only lets `require_approval_with_offline`
+/// Most public methods still return `Result<_, String>` ([`Client::consume`] and
+/// [`Client::withdraw`] return [`GatewayError`]); this lets `require_approval_with_offline`
 /// tell "the gateway could not be asked" from "the gateway answered no". A 4xx (403 in particular,
 /// the gateway's own fail-closed "cannot resolve the approval requirement") is a verdict, and routing
 /// a verdict to an out-of-band ceremony would turn a policy denial into a different approval route.
@@ -307,11 +387,13 @@ pub struct ReconcileReport {
 enum CallError {
     /// No HTTP response was received ([`TransportError::NoResponse`]).
     NoResponse(String),
-    /// The gateway answered with a non-2xx status. `message` is the full error text.
+    /// The gateway answered with a non-2xx status. `message` is the full error text; `refusal` is
+    /// the response's `x-intyga-refusal` code, when it carried a known one.
     Status {
         status: u16,
         body: String,
         message: String,
+        refusal: Option<&'static str>,
     },
     /// A response whose body could not be read, or a 2xx whose body is not what the gateway sends —
     /// a proxy page, a truncated response.
@@ -354,6 +436,62 @@ impl std::fmt::Display for CallError {
             | CallError::TransportOther(m)
             | CallError::Local(m) => f.write_str(m),
             CallError::Status { message, .. } => f.write_str(message),
+        }
+    }
+}
+
+/// Why [`Client::consume`] or [`Client::withdraw`] did not succeed.
+///
+/// These two calls return it where the others return a plain `String`, because the gateway says
+/// WHY it refused them. `message` (and `Display`) is the text a `String` error would have carried,
+/// and the error converts into one, so `?` keeps working in a function returning `Result<_, String>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GatewayError {
+    /// The HTTP status, when the gateway answered with a non-2xx. `None` when nothing was sent
+    /// (invalid input, missing credentials), no response arrived, or a 2xx body could not be read.
+    pub status: Option<u16>,
+    /// Why the gateway refused: one of [`AUTHORIZATION_REFUSALS`], from the `x-intyga-refusal`
+    /// response header. `None` when the header is absent, carries a code outside that list (codes
+    /// are case-sensitive), or the [`Transport`] does not pass response headers through. A refusal
+    /// with no code is still a refusal.
+    pub refusal: Option<&'static str>,
+    /// The full error text.
+    pub message: String,
+}
+
+impl std::fmt::Display for GatewayError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for GatewayError {}
+
+impl From<GatewayError> for String {
+    fn from(e: GatewayError) -> Self {
+        e.message
+    }
+}
+
+impl From<CallError> for GatewayError {
+    fn from(e: CallError) -> Self {
+        let message = e.to_string();
+        match e {
+            CallError::Status {
+                status, refusal, ..
+            } => GatewayError {
+                status: Some(status),
+                refusal,
+                message,
+            },
+            CallError::NoResponse(_)
+            | CallError::BadResponse(_)
+            | CallError::TransportOther(_)
+            | CallError::Local(_) => GatewayError {
+                status: None,
+                refusal: None,
+                message,
+            },
         }
     }
 }
@@ -448,6 +586,7 @@ impl<T: Transport> Client<T> {
                 status: res.status,
                 message: format!("token exchange failed: {} {}", res.status, res.body),
                 body: res.body,
+                refusal: None,
             });
         }
         let data: Value = serde_json::from_str(&res.body)
@@ -536,17 +675,22 @@ impl<T: Transport> Client<T> {
     /// every call, which made single-use redemption unreachable from this crate entirely: the
     /// challenge stayed APPROVED rather than CONSUMED, and remained replayable by any holder of the
     /// same token until it expired naturally.
+    ///
+    /// A refused redemption is an `Err`: the gateway answers 409, and [`GatewayError::refusal`]
+    /// names the cause (`already_used`, `action_mismatch`, `withdrawn`, …) when the response
+    /// carried a known code.
     pub fn consume(
         &mut self,
         nonce: &str,
         target: &str,
         action_type: &str,
         params: Option<Value>,
-    ) -> Result<ConsumeResult, String> {
+    ) -> Result<ConsumeResult, GatewayError> {
         if target.trim().is_empty() {
-            return Err(
+            return Err(CallError::Local(
                 "intyga: consume requires the same target the approval was bound to".to_string(),
-            );
+            )
+            .into());
         }
         let body = json!({
             "nonce": nonce,
@@ -554,8 +698,36 @@ impl<T: Transport> Client<T> {
             "actionType": action_type,
             "params": params.unwrap_or_else(|| json!({})),
         });
-        let res = self.do_json("POST", "/authorize/verify", Some(&body))?;
-        serde_json::from_str(&res).map_err(|e| format!("bad consume response: {}", e))
+        let res = self.do_json_inner("POST", "/authorize/verify", Some(&body))?;
+        serde_json::from_str(&res)
+            .map_err(|e| CallError::BadResponse(format!("bad consume response: {}", e)).into())
+    }
+
+    /// Take a challenge you requested back before it is redeemed: PENDING or APPROVED becomes
+    /// WITHDRAWN, the gateway refuses any later [`Client::consume`], and the ledger records that
+    /// you stood down and why. Use it when your own pre-execution check says no after the person
+    /// signed, so the approval does not stay redeemable until its expiry.
+    ///
+    /// `reason` is one of [`WITHDRAW_REASONS`]; anything else is refused here, before a request is
+    /// made. It records what the requester said; it is not the approver changing their mind. A
+    /// receipt you already fetched still verifies offline until its signed expiry, so a relying
+    /// party that verifies offline keeps its own used-nonce record. Idempotent.
+    ///
+    /// Returns the gateway's reply (`{"ok": true, "status": "WITHDRAWN"}`). A refused withdrawal
+    /// is an `Err` whose [`GatewayError::refusal`] names the cause, as for `consume`.
+    pub fn withdraw(&mut self, nonce: &str, reason: &str) -> Result<Value, GatewayError> {
+        if !WITHDRAW_REASONS.contains(&reason) {
+            return Err(CallError::Local(format!(
+                "intyga: withdraw reason must be one of {}",
+                WITHDRAW_REASONS.join(", ")
+            ))
+            .into());
+        }
+        let path = format!("/authorize/{}/withdraw", urlencode(nonce));
+        let body = json!({ "reason": reason });
+        let res = self.do_json_inner("POST", &path, Some(&body))?;
+        serde_json::from_str(&res)
+            .map_err(|e| CallError::BadResponse(format!("bad withdraw response: {}", e)).into())
     }
 
     /// DEWP §4.7: report that the consumed action was sent and how long evidence may take. Call after
@@ -857,9 +1029,9 @@ impl<T: Transport> Client<T> {
             if body_str.is_some() {
                 headers.push(("content-type", "application/json"));
             }
-            let res = self
+            let (res, response_headers) = self
                 .transport
-                .request(method, &url, &headers, body_str.as_deref())
+                .request_with_headers(method, &url, &headers, body_str.as_deref())
                 .map_err(CallError::from)?;
             if res.status == 401 && self.opts.token.is_none() && !retried {
                 self.cached = None;
@@ -871,6 +1043,7 @@ impl<T: Transport> Client<T> {
                     status: res.status,
                     message: format!("{} {} failed: {} {}", method, path, res.status, res.body),
                     body: res.body,
+                    refusal: refusal_code(&response_headers),
                 });
             }
             return Ok(res.body);
@@ -1002,6 +1175,17 @@ impl Transport for UreqTransport {
         headers: &[(&str, &str)],
         body: Option<&str>,
     ) -> Result<HttpResponse, TransportError> {
+        self.request_with_headers(method, url, headers, body)
+            .map(|(res, _)| res)
+    }
+
+    fn request_with_headers(
+        &self,
+        method: &str,
+        url: &str,
+        headers: &[(&str, &str)],
+        body: Option<&str>,
+    ) -> Result<(HttpResponse, Vec<(String, String)>), TransportError> {
         let agent = ureq::AgentBuilder::new()
             .timeout(Duration::from_secs(30))
             .redirects(0)
@@ -1022,6 +1206,17 @@ impl Transport for UreqTransport {
             Err(ureq::Error::Transport(t)) => return Err(classify_ureq_transport_error(&t)),
         };
         let status = resp.status();
+        // Every header line as a (lowercased name, value) pair, taken before the body consumes the
+        // response. A value that is not UTF-8 is left out, which is how ureq reports it too.
+        let mut names = resp.headers_names();
+        names.sort_unstable();
+        names.dedup();
+        let mut response_headers = Vec::new();
+        for name in &names {
+            for value in resp.all(name) {
+                response_headers.push((name.clone(), value.to_string()));
+            }
+        }
         // Read separately, and strictly: a body that cannot be read (an I/O error mid-body, over the
         // size cap, invalid UTF-8) came from something that answered, so it is never "could not
         // ask". Not `into_string`, which replaces invalid UTF-8 rather than refusing it.
@@ -1042,7 +1237,7 @@ impl Transport for UreqTransport {
             )));
         }
         let body = String::from_utf8(bytes).map_err(|e| unreadable(e.to_string()))?;
-        Ok(HttpResponse { status, body })
+        Ok((HttpResponse { status, body }, response_headers))
     }
 }
 
@@ -1371,6 +1566,38 @@ mod tests {
             "{:?}",
             down.map(|r| r.status)
         );
+    }
+
+    // The refusal code reaches a caller only if the built-in transport hands the response headers
+    // over, in whatever case the server wrote the name and one pair per header line.
+    #[test]
+    #[cfg(feature = "ureq-transport")]
+    fn default_transport_passes_response_headers_through() {
+        let (addr, server) = serve_once(
+            b"HTTP/1.1 409 Conflict\r\nX-Intyga-Refusal: already_used\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+        );
+        let (res, headers) = UreqTransport
+            .request_with_headers("GET", &format!("http://{addr}/authorize/n"), &[], None)
+            .expect("a 4xx must come back as Ok");
+        assert_eq!((res.status, res.body.as_str()), (409, "{}"));
+        assert_eq!(refusal_code(&headers), Some("already_used"));
+        server.join().unwrap();
+
+        // Sent twice, both lines arrive, and together they are not one code.
+        let (addr, server) = serve_once(
+            b"HTTP/1.1 409 Conflict\r\nx-intyga-refusal: already_used\r\nX-Intyga-Refusal: expired\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+        );
+        let (_, headers) = UreqTransport
+            .request_with_headers("GET", &format!("http://{addr}/authorize/n"), &[], None)
+            .unwrap();
+        let sent: Vec<&str> = headers
+            .iter()
+            .filter(|(name, _)| name == REFUSAL_HEADER)
+            .map(|(_, value)| value.as_str())
+            .collect();
+        assert_eq!(sent, ["already_used", "expired"]);
+        assert_eq!(refusal_code(&headers), None);
+        server.join().unwrap();
     }
 
     #[test]
@@ -1908,7 +2135,7 @@ mod tests {
         let err = client.consume("n_1", "   ", "wire", None).expect_err(
             "consume accepted a blank target; the gateway would have rejected it with a 400",
         );
-        assert!(err.contains("target"), "unexpected error: {}", err);
+        assert!(err.message.contains("target"), "unexpected error: {}", err);
     }
 
     #[test]

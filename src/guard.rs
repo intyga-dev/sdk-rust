@@ -217,7 +217,7 @@ impl ApprovalGuard {
                 &self.expected.action_type,
                 Some(bound.clone()),
             )
-            .map_err(ApprovalGuardError::Gateway)?;
+            .map_err(|e| ApprovalGuardError::Gateway(e.message))?;
         if !consumed.ok {
             return Err(ApprovalGuardError::NotConsumed(
                 consumed

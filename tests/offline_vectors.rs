@@ -13,15 +13,18 @@ use common::*;
 use intyga_sdk::{
     approver_anchor_excluding, create_offline_challenge, decode_challenge_envelope,
     decode_signature_envelope, encode_signature_envelope, parse_trust_anchor_file,
-    requirement_for_optional_requester, sign_challenge_envelope, trust_anchor_approvers,
-    trust_anchor_enrolled_device_keys, try_approver_anchor_excluding, use_offline_approval,
-    verify_trust_bundle, ApprovalWitness, ApproverTrustAnchor, BundleAnchorPurpose,
-    ChallengeOptions, OfflineAction, OfflineApprovalOptions, OfflineSigningKey, RequesterIdentity,
-    SignOptions, TrustAnchorPurpose, TrustBundle, VerifiedDelegation,
+    requirement_for_optional_requester, sign_challenge_envelope, sign_dual_payload,
+    trust_anchor_approvers, trust_anchor_enrolled_device_keys, try_approver_anchor_excluding,
+    use_offline_approval, verify_trust_bundle_with_pq, ApprovalWitness, ApproverTrustAnchor,
+    BundleAnchorPurpose, ChallengeOptions, DualPrivateKey, OfflineAction, OfflineApprovalOptions,
+    OfflineSigningKey, RequesterIdentity, SignOptions, TrustAnchorPurpose, TrustBundle,
+    TrustBundlePqPin, VerifiedDelegation, DUAL_KEY_UNSUPPORTED_REASON, PQ_UNSUPPORTED_REASON,
 };
+use intyga_verify::dual::{ml_dsa_supported, DUAL_SIG_ALG, ML_DSA_UNSUPPORTED_REASON};
 use p256::ecdsa::signature::Verifier;
 use p256::pkcs8::DecodePublicKey;
 use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
 
 fn cases(section: &str) -> &'static Vec<Value> {
     let cases = v()[section]
@@ -64,7 +67,7 @@ fn localized(text: &str) -> String {
         "the Rust api-name map must name exactly the shared tokens"
     );
     let mut order = tokens.clone();
-    order.sort_by(|a, b| b.len().cmp(&a.len()));
+    order.sort_by_key(|t| std::cmp::Reverse(t.len()));
     let mut out = text.to_string();
     for (i, token) in order.iter().enumerate() {
         out = out.replace(token, &format!("\u{0}{i}\u{0}"));
@@ -116,6 +119,62 @@ fn anchor_view(anchor: &ApproverTrustAnchor, probe: &[String]) -> (Value, Map<St
     (json!(dids), keys)
 }
 
+/// ADR 032 `dualKeys`: the P-256 half from `p256Seed` (`keyDerivation`), the ML-DSA-65 half from
+/// ξ = SHA-256(UTF-8(`mlDsaSeed`)) through the seed-only PKCS#8 form.
+fn dual_key(id: &str) -> (&'static Value, DualPrivateKey) {
+    let k = &v()["dualKeys"][id];
+    assert!(k.is_object(), "no dual key {id}");
+    let xi: [u8; 32] = Sha256::digest(str_of(&k["mlDsaSeed"]).as_bytes()).into();
+    (
+        k,
+        DualPrivateKey::from_ml_dsa_seed(key_from_seed(str_of(&k["p256Seed"])), xi),
+    )
+}
+
+/// Without the `pq` feature a pinned ML-DSA-65 key refuses the bundle before any PQ check; only a
+/// fault found earlier (the RS256 signature, `order-pq-rs256-checked-first`) keeps its own reason.
+fn assert_pq_unsupported(c: &Value, got: Option<&str>) {
+    let pinned = c
+        .get("reason")
+        .and_then(Value::as_str)
+        .map(localized)
+        .filter(|_| !ok(c));
+    assert!(
+        got == Some(PQ_UNSUPPORTED_REASON) || (pinned.is_some() && got == pinned.as_deref()),
+        "{}: {got:?} without ML-DSA support",
+        name(c)
+    );
+}
+
+#[test]
+fn derives_every_published_dual_key_from_its_seeds() {
+    let keys = v()["dualKeys"].as_object().expect("dualKeys");
+    assert!(!keys.is_empty());
+    for (id, k) in keys {
+        let (_, pair) = dual_key(id);
+        match sign_dual_payload("{}", &pair) {
+            Ok((public_key, signature)) => {
+                assert_eq!(public_key, str_of(&k["publicKey"]), "{id}");
+                assert!(intyga_verify::dual::verify_dual_signature(
+                    &public_key,
+                    "{}",
+                    &signature
+                ));
+            }
+            Err(reason) => {
+                assert!(!ml_dsa_supported(), "{id}: {reason}");
+                assert_eq!(reason, DUAL_KEY_UNSUPPORTED_REASON);
+                // The P-256 half still derives by the shared rule.
+                assert_eq!(
+                    STANDARD.decode(str_of(&k["publicKey"])).unwrap()[..91],
+                    STANDARD.decode(spki_of(pair.p256())).unwrap()[..],
+                    "{id}"
+                );
+            }
+        }
+    }
+}
+
 fn bundle() -> TrustBundle {
     serde_json::from_value(v()["bundle"].clone()).expect("the vectors' bundle parses")
 }
@@ -135,7 +194,20 @@ fn trust_bundle() {
     for c in cases("trustBundle") {
         // A case may pin its own gateway key (e.g. `pinned-key-not-rsa`); otherwise the shared one.
         let jwk = c.get("gatewayJwk").unwrap_or(&v()["gatewayJwk"]);
-        let r = verify_trust_bundle(str_of(&c["jws"]), jwk, Some(at(str_of(&c["asOf"]))));
+        // ADR 032: the PQ pin is present exactly when the case carries `gatewayPqJwk`.
+        let r = verify_trust_bundle_with_pq(
+            str_of(&c["jws"]),
+            jwk,
+            Some(at(str_of(&c["asOf"]))),
+            TrustBundlePqPin {
+                gateway_pq_jwk: c.get("gatewayPqJwk"),
+                pq_signature: c["pqSignature"].as_str(),
+            },
+        );
+        if !ml_dsa_supported() && c.get("gatewayPqJwk").is_some() {
+            assert_pq_unsupported(c, r.as_ref().err().map(String::as_str));
+            continue;
+        }
         assert_eq!(r.is_ok(), ok(c), "{}: {:?}", name(c), r.as_ref().err());
         match r {
             Ok(b) => assert_eq!(
@@ -205,7 +277,8 @@ fn bundle_anchor() {
 fn requirement_for_section() {
     for c in cases("requirementFor") {
         let mut raw = v()["bundle"].clone();
-        // `bundleVersion` overrides `v` (DIV §5a.4: version 2 carries requireEnrolledDevice).
+        // `bundleVersion` overrides `v` (DIV §5a.4: version 2 carries requireEnrolledDevice, version 3
+        // requirePostQuantum).
         if let Some(version) = c.get("bundleVersion") {
             raw["v"] = version.clone();
         }
@@ -430,17 +503,32 @@ fn signature_envelope() {
 fn sign_challenge() {
     for c in cases("signChallenge") {
         let signer = &c["signer"];
+        // ADR 032: `signer.dualKey` signs a dual witness with that dual key.
+        let dual = signer["dualKey"].as_str();
+        let private_key = match dual {
+            Some(id) => OfflineSigningKey::Dual(dual_key(id).1),
+            None => OfflineSigningKey::P256(key_from_seed(seed_of(
+                str_of(&signer["person"]),
+                str_of(&signer["key"]),
+            ))),
+        };
         let r = sign_challenge_envelope(
             str_of(&c["envelope"]),
             &SignOptions {
-                private_key: OfflineSigningKey::P256(key_from_seed(seed_of(
-                    str_of(&signer["person"]),
-                    str_of(&signer["key"]),
-                ))),
+                private_key,
                 signer_did: str_of(&c["signerDid"]).into(),
                 as_of: Some(at(str_of(&c["asOf"]))),
             },
         );
+        if dual.is_some() && !ml_dsa_supported() && ok(c) {
+            assert_eq!(
+                r.as_ref().err().map(String::as_str),
+                Some(DUAL_KEY_UNSUPPORTED_REASON),
+                "{}",
+                name(c)
+            );
+            continue;
+        }
         assert_eq!(r.is_ok(), ok(c), "{}: {:?}", name(c), r.as_ref().err());
         let signed = match r {
             Ok(signed) => signed,
@@ -472,6 +560,20 @@ fn sign_challenge() {
         let payload = decode_challenge_envelope(str_of(&c["envelope"]))
             .unwrap()
             .canonical_payload;
+        if dual.is_some() {
+            // A §4.4.2a dual signature over the challenge's canonical payload, never plain ES256.
+            assert_eq!(w.sig_alg.as_deref(), Some(DUAL_SIG_ALG));
+            assert!(
+                intyga_verify::dual::verify_dual_signature(
+                    str_of(&expect["signerPublicKey"]),
+                    &payload,
+                    &w.signature
+                ),
+                "{}",
+                name(c)
+            );
+            continue;
+        }
         let key = p256::ecdsa::VerifyingKey::from_public_key_der(
             &STANDARD.decode(str_of(&expect["signerPublicKey"])).unwrap(),
         )
@@ -522,6 +624,24 @@ fn offline_approval() {
         if let Some(jws) = c["bundleJws"].as_str() {
             std::fs::write(dir.path().join("trust-bundle.jws"), jws).unwrap();
         }
+        // ADR 032: a case's own gateway key, and the PQ co-signature files when present.
+        if let Some(jwk) = c.get("gatewayJwk") {
+            std::fs::write(
+                dir.path().join("gateway-key.jwk.json"),
+                serde_json::to_string(jwk).unwrap(),
+            )
+            .unwrap();
+        }
+        if let Some(pq_signature) = c["pqSignature"].as_str() {
+            std::fs::write(dir.path().join("trust-bundle-pq.jws"), pq_signature).unwrap();
+        }
+        if let Some(pq_jwk) = c.get("gatewayPqJwk") {
+            std::fs::write(
+                dir.path().join("gateway-pq-key.jwk.json"),
+                serde_json::to_string(pq_jwk).unwrap(),
+            )
+            .unwrap();
+        }
         let delegation_dir = if let Some(artifacts) = c["delegationArtifacts"].as_array() {
             let d = dir.path().join("delegations");
             std::fs::create_dir(&d).unwrap();
@@ -570,6 +690,23 @@ fn offline_approval() {
                 .iter()
                 .map(|s| match s.get("raw") {
                     Some(raw) => str_of(raw).to_string(),
+                    // ADR 032: a dual witness under that dual key's DID. Without the `pq` feature
+                    // nothing can sign one, so a placeholder of the right shape stands in; the
+                    // verifier must refuse it as unsupported before looking at the bytes.
+                    None if s.get("dualKey").is_some() => {
+                        let (k, pair) = dual_key(str_of(&s["dualKey"]));
+                        let signature = sign_dual_payload(&challenge.canonical_payload, &pair)
+                            .map(|(_, signature)| signature)
+                            .unwrap_or_else(|_| STANDARD.encode([0u8; 3373]));
+                        encode_signature_envelope(&ApprovalWitness {
+                            signer_did: Some(str_of(&k["did"]).into()),
+                            signer_public_key: str_of(&k["publicKey"]).into(),
+                            signature,
+                            sig_alg: Some(DUAL_SIG_ALG.into()),
+                            authenticator_data: None,
+                            client_data_json: None,
+                        })
+                    }
                     None => {
                         let id = str_of(&s["person"]);
                         let claim = s.get("claimDid").map_or(id, str_of);
@@ -588,6 +725,26 @@ fn offline_approval() {
         opts.warn = Some(Box::new(|_: &str| {}));
 
         let r = use_offline_approval(&action, &opts);
+        if !ml_dsa_supported() && c.get("gatewayPqJwk").is_some() {
+            assert_pq_unsupported(c, r.as_ref().err().map(String::as_str));
+            continue;
+        }
+        if !ml_dsa_supported()
+            && c["signers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|s| s.get("dualKey").is_some())
+        {
+            // A dual witness is refused as unsupported, never counted.
+            let reason = r.as_ref().expect_err(name(c));
+            assert!(
+                reason.contains(ML_DSA_UNSUPPORTED_REASON),
+                "{}: {reason}",
+                name(c)
+            );
+            continue;
+        }
         assert_eq!(r.is_ok(), ok(c), "{}: {:?}", name(c), r.as_ref().err());
         if c["bufferFailure"].as_bool() == Some(true) {
             assert!(r.as_ref().unwrap_err().contains("could not buffer"));
@@ -641,6 +798,8 @@ fn every_section_is_exercised() {
         "delegations",
         "requesterDid",
         "offlineApproval",
+        "dualKeys",
+        "dualKeyDerivation",
     ];
     for key in v().as_object().unwrap().keys() {
         assert!(

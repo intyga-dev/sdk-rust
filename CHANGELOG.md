@@ -3,6 +3,49 @@
 All notable changes to `intyga-sdk` (Rust) are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow [SemVer](https://semver.org/).
 
+## [2.4.0]
+
+- **Refused redemption now names its cause.** `consume` returns `Result<ConsumeResult, GatewayError>`
+  where `GatewayError { status, refusal, message }` carries the closed code the gateway sends in the
+  `x-intyga-refusal` response header (`AUTHORIZATION_REFUSALS`: `already_used`, `action_mismatch`,
+  `expired`, `standing_lost`, `withdrawn`, …), `None` for a value outside the list or a header sent
+  more than once. **Source-breaking:** the error type was `String`; `?` into `String` or
+  `Box<dyn Error>` still compiles, code that binds the error as a `String` does not. The other
+  methods still return `String`.
+- **`withdraw(nonce, reason)`** — the requester takes a `PENDING` or `APPROVED` challenge back before
+  it is redeemed (`WITHDRAW_REASONS`: `not_needed`, `execution_refused`, `superseded`; any other
+  reason is refused before a request is made). The gateway refuses any later `consume` and the
+  ledger records the withdrawal. It is the requester's statement, not the approver changing their
+  mind, and it does not reach a receipt already fetched: that still verifies offline until its
+  signed expiry.
+- `ApprovalStatus::Withdrawn`: terminal, never authorizing. **Source-breaking** for an exhaustive
+  `match` on `ApprovalStatus`, which is not `#[non_exhaustive]`.
+- `Transport::request_with_headers` (provided method): a transport that implements only `request`
+  still compiles and reports no refusal code.
+- Contract shared with the TypeScript, Python, Go and Java SDKs:
+  `authorization-refusal-vectors.json`.
+- ADR 032 on the offline-approval surface (DIV 1.4.0 §5a), behind a new optional cargo feature `pq` (enables
+  `intyga-verify/pq` and `aws-lc-rs`; off by default):
+  - Trust bundles: version 3 exactly when some entry carries `requirePostQuantum: true` (only in v3,
+    only as `true`, never with a hardware requirement); version 3 also admits
+    `requireEnrolledDevice`. `BundlePolicy::require_post_quantum`, carried by `requirement_for*`.
+    The offline-vs-ordinary key split compares keys by alias identity.
+  - `verify_trust_bundle_with_pq` / `TrustBundlePqPin`: with a pinned gateway ML-DSA-65 key (AKP
+    JWK) the `pqSignature` co-signature is required and verified after RS256 (`PQ_*` reasons, the
+    reference's order). `load_trust_bundle` reads `gateway-pq-key.jwk.json` and
+    `trust-bundle-pq.jws`; `TrustBundleFiles` gains `pq_signature` / `gateway_pq_jwk` (and
+    `Default`).
+  - `create_offline_challenge` refuses a post-quantum rule; a delegation never satisfies one.
+  - Dual offline keys: `OfflineSigningKey::Dual(DualPrivateKey)` or a PEM with exactly two PKCS#8
+    `PRIVATE KEY` blocks (P-256, then ML-DSA-65 seed-only or seed + expanded) sign an
+    `ES256+ML-DSA-65` witness, never plain ES256. `sign_dual_payload`,
+    `offline_signing_key_proof(_message)`, `generate_dual_offline_key` (`pq` only). Without `pq` a
+    dual key is refused with `DUAL_KEY_UNSUPPORTED_REASON`. `openssl ecparam -genkey` output
+    (`EC PARAMETERS` + `EC PRIVATE KEY`) keeps signing ES256.
+- Depends on `intyga-verify` 2.5.0 (`ES256+ML-DSA-65` witnesses, `requirePostQuantum`, `ML-DSA-65`
+  anchors; see its changelog). Enable with `intyga-sdk = { version = "2.4", features = ["pq"] }`;
+  without the feature every post-quantum input is refused with a stated reason, never accepted.
+
 ## [2.3.1]
 
 - Depends on `intyga-verify` 2.4.0 (millisecond-precise authority and platform bounds; malformed

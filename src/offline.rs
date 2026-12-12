@@ -201,6 +201,14 @@ pub fn create_offline_challenge(
             action.action_type
         ));
     }
+    // ADR 032: requirePostQuantum is defined for ordinary intents only, so no offline payload can
+    // carry it — and dropping it would sign a weaker policy than the rule's.
+    if resolved.requirement.require_post_quantum == Some(true) {
+        return Err(format!(
+            "\"{}\" requires a post-quantum witness, which an offline approval cannot require — this action cannot be approved out of band (DIV §5a.3)",
+            action.action_type
+        ));
+    }
 
     let window = opts
         .window_minutes
@@ -529,14 +537,22 @@ pub fn decode_signature_envelope(envelope: &str) -> Result<ApprovalWitness, Stri
     })
 }
 
-/// An approver's offline signing key: a P-256 private key.
+/// An approver's offline signing key: a P-256 private key, or (ADR 032) a dual P-256 + ML-DSA-65
+/// key, which signs an `ES256+ML-DSA-65` witness instead.
+///
+/// PEM text holding exactly two PKCS#8 `PRIVATE KEY` blocks — P-256 first, ML-DSA-65 second, what
+/// `intyga keygen --offline --pq` writes — is a dual key. Any other multi-block PEM is refused with
+/// [`DUAL_KEY_PEM_REASON`], except `openssl ecparam -genkey`'s `EC PARAMETERS` + `EC PRIVATE KEY`
+/// pair, which stays the single-key P-256 form it always was in this SDK.
 pub enum OfflineSigningKey {
-    /// PEM text: PKCS#8 (`BEGIN PRIVATE KEY`) or SEC1 (`BEGIN EC PRIVATE KEY`).
+    /// PEM text: PKCS#8 (`BEGIN PRIVATE KEY`) or SEC1 (`BEGIN EC PRIVATE KEY`), or a dual key.
     Pem(String),
     /// PKCS#8 DER bytes (PEM bytes are also recognized).
     Der(Vec<u8>),
     /// An already-parsed key.
     P256(SigningKey),
+    /// An already-assembled dual key (ADR 032).
+    Dual(DualPrivateKey),
 }
 
 impl std::fmt::Debug for OfflineSigningKey {
@@ -546,8 +562,322 @@ impl std::fmt::Debug for OfflineSigningKey {
             OfflineSigningKey::Pem(_) => "OfflineSigningKey::Pem(..)",
             OfflineSigningKey::Der(_) => "OfflineSigningKey::Der(..)",
             OfflineSigningKey::P256(_) => "OfflineSigningKey::P256(..)",
+            OfflineSigningKey::Dual(_) => "OfflineSigningKey::Dual(..)",
         })
     }
+}
+
+/// Refusal texts for dual offline keys (ADR 032). Identical in every SDK.
+pub const DUAL_KEY_PEM_REASON: &str = "a dual offline key file must hold exactly two PRIVATE KEY (PKCS#8) blocks: the P-256 key, then the ML-DSA-65 key";
+pub const DUAL_KEY_UNSUPPORTED_REASON: &str = "this is a dual ES256+ML-DSA-65 key, but this runtime has no ML-DSA-65 support — refusing rather than signing with one half";
+
+/// `PrivateKeyInfo` prefix of a seed-only ML-DSA-65 PKCS#8 (RFC 9881 `seed [0]`, 54 bytes in all):
+/// version 0, the ML-DSA-65 AlgorithmIdentifier, then an OCTET STRING holding `[0] 32-byte seed`.
+const ML_DSA_65_SEED_PKCS8_PREFIX: [u8; 22] = [
+    0x30, 0x34, 0x02, 0x01, 0x00, 0x30, 0x0b, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04,
+    0x03, 0x12, 0x04, 0x22, 0x80, 0x20,
+];
+
+/// A dual offline signing key (ADR 032): a P-256 key and an ML-DSA-65 key generated for the pair.
+/// The P-256 half MUST never also sign a plain ES256 witness. The ML-DSA-65 half is kept as its
+/// PKCS#8 encoding (seed-only, or seed + expanded key) and parsed only when signing, which needs
+/// the `pq` feature.
+#[derive(Clone)]
+pub struct DualPrivateKey {
+    p256: SigningKey,
+    ml_dsa_pkcs8: Vec<u8>,
+}
+
+impl DualPrivateKey {
+    /// From a P-256 key and an ML-DSA-65 PKCS#8 (seed-only or seed + expanded).
+    pub fn new(p256: SigningKey, ml_dsa_pkcs8: Vec<u8>) -> Self {
+        Self { p256, ml_dsa_pkcs8 }
+    }
+
+    /// From a P-256 key and the 32-byte ML-DSA-65 seed ξ (FIPS 204 `KeyGen` input), through the
+    /// seed-only PKCS#8 form.
+    pub fn from_ml_dsa_seed(p256: SigningKey, xi: [u8; 32]) -> Self {
+        let mut der = ML_DSA_65_SEED_PKCS8_PREFIX.to_vec();
+        der.extend_from_slice(&xi);
+        Self::new(p256, der)
+    }
+
+    /// The P-256 half.
+    pub fn p256(&self) -> &SigningKey {
+        &self.p256
+    }
+
+    /// The ML-DSA-65 half's PKCS#8 DER.
+    pub fn ml_dsa_pkcs8(&self) -> &[u8] {
+        &self.ml_dsa_pkcs8
+    }
+}
+
+/// A dual key ready to sign: both halves parsed, plus its 2065-byte public encoding. Only ever
+/// built with the `pq` feature.
+#[cfg_attr(not(feature = "pq"), allow(dead_code))]
+struct LoadedDualKey {
+    p256: SigningKey,
+    #[cfg(feature = "pq")]
+    ml_dsa: aws_lc_rs::signature::PqdsaKeyPair,
+    public_key: String,
+}
+
+/// One PEM block: its label and its base64 body.
+struct PemBlock<'a> {
+    label: &'a str,
+    text: &'a str,
+}
+
+/// Every `-----BEGIN L-----…-----END L-----` block (label `[A-Z0-9 ]+`), in order — the reference's
+/// `PEM_BLOCK` pattern.
+fn pem_blocks(text: &str) -> Vec<PemBlock<'_>> {
+    let mut blocks = Vec::new();
+    let mut rest = 0;
+    while let Some(at) = text[rest..].find("-----BEGIN ") {
+        let start = rest + at;
+        let label_start = start + "-----BEGIN ".len();
+        let Some(label_len) = text[label_start..].find("-----") else {
+            break;
+        };
+        let label = &text[label_start..label_start + label_len];
+        if label.is_empty()
+            || !label
+                .bytes()
+                .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == b' ')
+        {
+            rest = label_start;
+            continue;
+        }
+        let end_marker = format!("-----END {label}-----");
+        let Some(end_at) = text[label_start..].find(&end_marker) else {
+            rest = label_start;
+            continue;
+        };
+        let end = label_start + end_at + end_marker.len();
+        blocks.push(PemBlock {
+            label,
+            text: &text[start..end],
+        });
+        rest = end;
+    }
+    blocks
+}
+
+/// What a key input turned out to be.
+enum ResolvedKey {
+    Single(SigningKey),
+    Dual(LoadedDualKey),
+}
+
+/// Recognise a dual private key (a [`DualPrivateKey`], or PEM text with more than one block) and
+/// load it; `Ok(None)` for a single-key input (the ES256 path); `Err` with the refusal otherwise.
+fn read_dual_private_key(input: &OfflineSigningKey) -> Result<Option<LoadedDualKey>, String> {
+    let pair = match input {
+        OfflineSigningKey::Dual(pair) => pair.clone(),
+        OfflineSigningKey::P256(_) => return Ok(None),
+        OfflineSigningKey::Pem(text) => match dual_pair_from_pem(text)? {
+            Some(pair) => pair,
+            None => return Ok(None),
+        },
+        OfflineSigningKey::Der(bytes) => match std::str::from_utf8(bytes) {
+            Ok(text) if text.contains("-----BEGIN") => match dual_pair_from_pem(text)? {
+                Some(pair) => pair,
+                None => return Ok(None),
+            },
+            _ => return Ok(None),
+        },
+    };
+    load_dual_key(&pair).map(Some)
+}
+
+/// The dual pair in PEM text, `Ok(None)` when the text is a single-key PEM.
+fn dual_pair_from_pem(text: &str) -> Result<Option<DualPrivateKey>, String> {
+    if !text.contains("-----BEGIN") {
+        return Ok(None);
+    }
+    let blocks = pem_blocks(text);
+    if blocks.len() <= 1 {
+        return Ok(None);
+    }
+    // This SDK has always read `openssl ecparam -genkey` output (EC PARAMETERS, then the SEC1 key)
+    // as one P-256 key; that is not a dual key file and keeps its meaning.
+    if blocks.len() == 2
+        && blocks[0].label == "EC PARAMETERS"
+        && blocks[1].label == "EC PRIVATE KEY"
+    {
+        return Ok(None);
+    }
+    if blocks.len() != 2 || blocks.iter().any(|b| b.label != "PRIVATE KEY") {
+        return Err(DUAL_KEY_PEM_REASON.into());
+    }
+    if !intyga_verify::dual::ml_dsa_supported() {
+        return Err(DUAL_KEY_UNSUPPORTED_REASON.into());
+    }
+    use p256::pkcs8::DecodePrivateKey;
+    let p256 = SigningKey::from_pkcs8_pem(blocks[0].text).map_err(|_| DUAL_KEY_PEM_REASON)?;
+    let body: String = blocks[1]
+        .text
+        .lines()
+        .filter(|line| !line.starts_with("-----"))
+        .map(str::trim)
+        .collect();
+    let ml_dsa_pkcs8 = STANDARD.decode(body).map_err(|_| DUAL_KEY_PEM_REASON)?;
+    Ok(Some(DualPrivateKey::new(p256, ml_dsa_pkcs8)))
+}
+
+#[cfg(feature = "pq")]
+fn load_dual_key(pair: &DualPrivateKey) -> Result<LoadedDualKey, String> {
+    use aws_lc_rs::signature::{KeyPair as _, PqdsaKeyPair, ML_DSA_65_SIGNING};
+    use p256::pkcs8::EncodePublicKey;
+    // Seed-only and seed + expanded are both accepted; when both are present aws-lc checks that they
+    // agree. Anything that is not ML-DSA-65 (another parameter set included) is refused.
+    let ml_dsa = PqdsaKeyPair::from_pkcs8(&ML_DSA_65_SIGNING, &pair.ml_dsa_pkcs8)
+        .map_err(|_| DUAL_KEY_PEM_REASON)?;
+    let mut public = p256::PublicKey::from(pair.p256.verifying_key())
+        .to_public_key_der()
+        .map_err(|_| DUAL_KEY_PEM_REASON)?
+        .as_bytes()
+        .to_vec();
+    public.extend_from_slice(&intyga_verify::dual::ML_DSA_65_SPKI_PREFIX);
+    public.extend_from_slice(ml_dsa.public_key().as_ref());
+    if intyga_verify::dual::parse_dual_public_key_bytes(&public).is_none() {
+        return Err(DUAL_KEY_PEM_REASON.into());
+    }
+    Ok(LoadedDualKey {
+        p256: pair.p256.clone(),
+        ml_dsa,
+        public_key: STANDARD.encode(&public),
+    })
+}
+
+#[cfg(not(feature = "pq"))]
+fn load_dual_key(_pair: &DualPrivateKey) -> Result<LoadedDualKey, String> {
+    Err(DUAL_KEY_UNSUPPORTED_REASON.into())
+}
+
+/// The DIV §4.4.2a dual signature over `payload`: ES256 (P1363) ‖ ML-DSA-65 (pure, empty context).
+#[cfg(feature = "pq")]
+fn sign_dual_message(payload: &str, key: &LoadedDualKey) -> Result<String, String> {
+    let message = intyga_verify::dual::dual_signature_message(payload);
+    let ec: Signature = key.p256.sign(&message);
+    let mut signature = ec.to_bytes().to_vec();
+    let mut ml = vec![0u8; intyga_verify::dual::ML_DSA_65_SIGNATURE_LENGTH];
+    let written = key
+        .ml_dsa
+        .sign(&message, &mut ml)
+        .map_err(|_| "ML-DSA-65 signing failed".to_string())?;
+    signature.extend_from_slice(&ml[..written]);
+    Ok(STANDARD.encode(signature))
+}
+
+#[cfg(not(feature = "pq"))]
+fn sign_dual_message(_payload: &str, _key: &LoadedDualKey) -> Result<String, String> {
+    Err(DUAL_KEY_UNSUPPORTED_REASON.into())
+}
+
+fn resolve_key(input: &OfflineSigningKey) -> Result<ResolvedKey, String> {
+    if let Some(dual) = read_dual_private_key(input)? {
+        return Ok(ResolvedKey::Dual(dual));
+    }
+    input
+        .signing_key()
+        .map(ResolvedKey::Single)
+        .map_err(|why| format!("could not read the private key: {why}"))
+}
+
+/// Sign `payload` (a canonical payload) with a dual key: the base64 2065-byte public key and the
+/// base64 DIV §4.4.2a dual signature (ES256 P1363 ‖ ML-DSA-65, pure, empty context) over the tagged
+/// message. A producer helper; a relying party never needs it. Without the `pq` feature it refuses
+/// with [`DUAL_KEY_UNSUPPORTED_REASON`].
+pub fn sign_dual_payload(payload: &str, key: &DualPrivateKey) -> Result<(String, String), String> {
+    let loaded = load_dual_key(key)?;
+    let signature = sign_dual_message(payload, &loaded)?;
+    Ok((loaded.public_key, signature))
+}
+
+/// The proof-of-possession message an offline signing key signs at registration.
+pub fn offline_signing_key_proof_message(did: &str) -> String {
+    format!("intyga-offline-signing-key:v1:{did}")
+}
+
+/// A registration proof of possession for an offline signing key (DIV §5a, ADR 032).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OfflineSigningKeyProof {
+    /// base64: the P-256 SPKI, or the 2065-byte dual key.
+    pub public_key: String,
+    /// base64: a DER ES256 signature (what `openssl dgst -sha256 -sign` prints), or the dual
+    /// signature over the §4.4.2a-tagged message.
+    pub proof: String,
+    /// `ES256` or `ES256+ML-DSA-65`.
+    pub algorithm: String,
+}
+
+/// The registration proof of possession over [`offline_signing_key_proof_message`]: for a dual key
+/// the dual signature, for a P-256 key a base64 DER ES256 signature.
+pub fn offline_signing_key_proof(
+    private_key: &OfflineSigningKey,
+    did: &str,
+) -> Result<OfflineSigningKeyProof, String> {
+    let message = offline_signing_key_proof_message(did);
+    match resolve_key(private_key)? {
+        ResolvedKey::Dual(dual) => Ok(OfflineSigningKeyProof {
+            proof: sign_dual_message(&message, &dual)?,
+            public_key: dual.public_key,
+            algorithm: intyga_verify::dual::DUAL_SIG_ALG.into(),
+        }),
+        ResolvedKey::Single(key) => {
+            use p256::pkcs8::EncodePublicKey;
+            let signature: Signature = key.sign(message.as_bytes());
+            let spki = p256::PublicKey::from(key.verifying_key())
+                .to_public_key_der()
+                .map_err(|e| format!("could not encode the signer's public key: {e}"))?;
+            Ok(OfflineSigningKeyProof {
+                public_key: STANDARD.encode(spki.as_bytes()),
+                proof: STANDARD.encode(signature.to_der().as_bytes()),
+                algorithm: "ES256".into(),
+            })
+        }
+    }
+}
+
+/// A freshly generated dual offline signing key (ADR 032): the private PEM (two PKCS#8 blocks, P-256
+/// first, the ML-DSA-65 block in the seed-only form) and the base64 2065-byte public key.
+#[cfg(feature = "pq")]
+pub fn generate_dual_offline_key() -> Result<(String, String), String> {
+    use p256::pkcs8::{EncodePrivateKey, LineEnding};
+    let mut xi = [0u8; 32];
+    getrandom::getrandom(&mut xi).map_err(|e| format!("no OS randomness: {e}"))?;
+    // A uniformly random scalar: an out-of-range draw (probability ~2^-32) is simply redrawn.
+    let p256 = loop {
+        let mut seed = [0u8; 32];
+        getrandom::getrandom(&mut seed).map_err(|e| format!("no OS randomness: {e}"))?;
+        if let Ok(key) = SigningKey::from_slice(&seed) {
+            break key;
+        }
+    };
+    let pair = DualPrivateKey::from_ml_dsa_seed(p256.clone(), xi);
+    let loaded = load_dual_key(&pair)?;
+    let ec_pem = p256
+        .to_pkcs8_pem(LineEnding::LF)
+        .map_err(|e| e.to_string())?
+        .to_string();
+    Ok((
+        format!("{ec_pem}{}", pem_encode("PRIVATE KEY", pair.ml_dsa_pkcs8())),
+        loaded.public_key,
+    ))
+}
+
+#[cfg(feature = "pq")]
+fn pem_encode(label: &str, der: &[u8]) -> String {
+    let body = STANDARD.encode(der);
+    let mut out = format!("-----BEGIN {label}-----\n");
+    for chunk in body.as_bytes().chunks(64) {
+        out.push_str(std::str::from_utf8(chunk).unwrap_or_default());
+        out.push('\n');
+    }
+    out.push_str(&format!("-----END {label}-----\n"));
+    out
 }
 
 fn signing_key_from_pem(pem: &str) -> Result<SigningKey, String> {
@@ -573,6 +903,10 @@ impl OfflineSigningKey {
         use p256::pkcs8::DecodePrivateKey;
         match self {
             OfflineSigningKey::P256(k) => Ok(k.clone()),
+            // A dual key never signs plain ES256 with its P-256 half (ADR 032).
+            OfflineSigningKey::Dual(_) => {
+                Err("a dual ES256+ML-DSA-65 key never signs a plain ES256 signature".into())
+            }
             OfflineSigningKey::Pem(pem) => signing_key_from_pem(pem),
             OfflineSigningKey::Der(bytes) => match std::str::from_utf8(bytes) {
                 Ok(text) if text.contains("-----BEGIN") => signing_key_from_pem(text),
@@ -629,10 +963,24 @@ pub fn sign_challenge_envelope(
     if !opts.signer_did.starts_with("did:") {
         return Err("signerDid must be a DID".into());
     }
-    let key = opts
-        .private_key
-        .signing_key()
-        .map_err(|why| format!("could not read the private key: {why}"))?;
+    // ADR 032: a dual key signs an `ES256+ML-DSA-65` witness, never plain ES256 with its P-256 half.
+    let key = match resolve_key(&opts.private_key)? {
+        ResolvedKey::Dual(dual) => {
+            let envelope = encode_signature_envelope(&ApprovalWitness {
+                signer_did: Some(opts.signer_did.clone()),
+                signature: sign_dual_message(&challenge.canonical_payload, &dual)?,
+                signer_public_key: dual.public_key,
+                sig_alg: Some(intyga_verify::dual::DUAL_SIG_ALG.into()),
+                authenticator_data: None,
+                client_data_json: None,
+            });
+            return Ok(SignedChallenge {
+                envelope,
+                challenge,
+            });
+        }
+        ResolvedKey::Single(key) => key,
+    };
     let signature: Signature = key.sign(challenge.canonical_payload.as_bytes());
     let spki = {
         use p256::pkcs8::EncodePublicKey;
@@ -961,6 +1309,7 @@ fn requirement_floor_of(rule: &ApprovalRequirement) -> RequirementFloor {
         requester_cannot_approve: rule.requester_cannot_approve,
         require_hardware_key: rule.require_hardware_key,
         require_enrolled_device: rule.require_enrolled_device == Some(true),
+        require_post_quantum: rule.require_post_quantum == Some(true),
         excluded_signer_dids: rule.excluded_signer_dids.clone(),
     }
 }
@@ -1113,6 +1462,8 @@ fn find_delegation(
                     // A delegation can never carry requireEnrolledDevice (DIV §4.3.2), so it can
                     // never be as strict as an ordinary rule that demands an enrolled device.
                     || ordinary.require_enrolled_device == Some(true)
+                    // Nor requirePostQuantum (ADR 032), for the same reason.
+                    || ordinary.require_post_quantum == Some(true)
                     || (ordinary.requester_cannot_approve && !sealed.requester_cannot_approve)
                     || ordinary
                         .excluded_signer_dids
