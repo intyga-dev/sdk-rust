@@ -13,6 +13,7 @@ All notable changes to `intyga-sdk` (Rust) are documented here. The format follo
 - The `timeout_seconds` documentation now states the range (1 to 86,400 seconds), the hosted default (120) and
   the 300-second ceiling for an AI agent's request.
 - Depends on `intyga-verify` 2.6.1 (was 2.6.0). No change to verification.
+- README: where the console exports the trust-anchor file, with a direct link.
 
 ## [2.4.1]
 
