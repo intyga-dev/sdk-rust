@@ -138,7 +138,9 @@ pub struct AuthorizeOptions {
     pub params: Option<Value>,
     /// RP-asserted continuity context for an AI agent; the PEP must recheck it at execution.
     pub agent_context: Option<Value>,
-    /// Optional override for the server's default challenge TTL, in seconds.
+    /// Optional lifetime of the approval in seconds, 1 to 86,400. `None` means the gateway's default
+    /// (120 on the hosted service). It covers signing, [`Client::consume`] and offline verification
+    /// together, not only the wait for a signature. An AI_AGENT request is held to 300.
     pub timeout_seconds: Option<u64>,
 }
 
@@ -148,6 +150,11 @@ pub struct AuthorizeResponse {
     pub status: ApprovalStatus,
     #[serde(rename = "agentContext", default)]
     pub agent_context: Option<Value>,
+    /// The signed expiry (RFC 3339, UTC), exactly as the approver signs it. It bounds signing,
+    /// [`Client::consume`] and offline verification alike, so act before it. `None` from a gateway
+    /// that predates the field.
+    #[serde(rename = "expiresAt", default)]
+    pub expires_at: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -176,6 +183,11 @@ pub struct ApprovalResult {
     /// statements signed by a registered evidence source — what it observed, not physical proof.
     #[serde(default)]
     pub execution: Option<Value>,
+    /// The signed expiry, as in [`AuthorizeResponse::expires_at`]. `None` from a gateway that predates
+    /// the field, for a nonce the gateway does not know as yours, and on an
+    /// [`ApprovalStatus::OfflineApproved`] result.
+    #[serde(rename = "expiresAt", default)]
+    pub expires_at: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -855,6 +867,7 @@ impl<T: Transport> Client<T> {
             nonce: Some(nonce.clone()),
             agent_context: auth_res.agent_context.clone(),
             execution: None,
+            expires_at: auth_res.expires_at.clone(),
         };
         let mut consecutive_errors = 0u32;
         // The first error in the current streak that was NOT "could not ask" (a 4xx, an unreadable
@@ -877,6 +890,7 @@ impl<T: Transport> Client<T> {
                     if r.status != ApprovalStatus::Pending {
                         r.nonce = Some(nonce);
                         r.agent_context = auth_res.agent_context;
+                        r.expires_at = auth_res.expires_at.or(r.expires_at);
                         return Ok(r);
                     }
                 }
@@ -908,14 +922,7 @@ impl<T: Transport> Client<T> {
                 }
             }
             if Instant::now() >= deadline {
-                return Ok(ApprovalResult {
-                    status: ApprovalStatus::Expired,
-                    agent_context: auth_res.agent_context,
-                    signature_hash: None,
-                    receipt: None,
-                    nonce: Some(nonce),
-                    execution: None,
-                });
+                return Ok(expired());
             }
             std::thread::sleep(interval.min(deadline.saturating_duration_since(Instant::now())));
         }
@@ -1093,6 +1100,7 @@ fn offline_fallback(
             nonce: Some(approval.nonce),
             // An offline approval was never consumed at the gateway, so it has no §4.7 record yet.
             execution: None,
+            expires_at: None,
         }),
         Err(reason) => Err(format!(
             "{cause} — and the offline approval did not complete: {reason}"
@@ -1717,6 +1725,85 @@ mod tests {
             .unwrap();
         assert_eq!(result.status, ApprovalStatus::Expired);
         assert_eq!(result.nonce.as_deref(), Some("late"));
+    }
+
+    /// `expires_at` is the exact signed string, from authorize, status and require_approval alike.
+    #[test]
+    fn the_signed_expiry_is_exposed() {
+        const SIGNED: &str = "2026-12-30T10:02:00.000Z";
+        fn run(
+            created: &str,
+            polled: &str,
+            timeout: Duration,
+        ) -> (AuthorizeResponse, ApprovalResult, ApprovalResult) {
+            struct Fixed(String, String);
+            impl Transport for Fixed {
+                fn request(
+                    &self,
+                    method: &str,
+                    _: &str,
+                    _: &[(&str, &str)],
+                    _: Option<&str>,
+                ) -> Result<HttpResponse, TransportError> {
+                    let body = if method == "POST" { &self.0 } else { &self.1 };
+                    Ok(HttpResponse {
+                        status: 200,
+                        body: body.clone(),
+                    })
+                }
+            }
+            let created = format!(r#"{{"nonce":"n1","status":"PENDING"{created}}}"#);
+            let mut client = Client::with_transport(
+                ClientOptions {
+                    gateway_url: "https://gw.example".into(),
+                    token: Some("t".into()),
+                    ..Default::default()
+                },
+                Fixed(created, polled.to_string()),
+            )
+            .unwrap();
+            let authorize = AuthorizeOptions {
+                target: Some("prod".into()),
+                ..Default::default()
+            };
+            let opened = client.authorize("wire", &authorize).unwrap();
+            let status = client.status("n1").unwrap();
+            let waited = client
+                .require_approval(
+                    "wire",
+                    &RequireApprovalOptions {
+                        authorize,
+                        timeout,
+                        interval: Duration::from_millis(1),
+                    },
+                )
+                .unwrap();
+            (opened, status, waited)
+        }
+        let field = format!(r#","expiresAt":"{SIGNED}""#);
+        let approved = format!(r#"{{"status":"APPROVED"{field}}}"#);
+        let long = Duration::from_secs(5);
+
+        let (opened, status, waited) = run(&field, &approved, long);
+        assert_eq!(opened.expires_at.as_deref(), Some(SIGNED));
+        assert_eq!(status.expires_at.as_deref(), Some(SIGNED));
+        assert_eq!(waited.status, ApprovalStatus::Approved);
+        assert_eq!(waited.expires_at.as_deref(), Some(SIGNED));
+
+        // A wait that runs out locally still says when the approval itself ends.
+        let (_, _, waited) = run(&field, r#"{"status":"PENDING"}"#, Duration::from_millis(20));
+        assert_eq!(waited.status, ApprovalStatus::Expired);
+        assert_eq!(waited.expires_at.as_deref(), Some(SIGNED));
+
+        // The value from creation wins; a poll supplies it only when creation did not.
+        let other = r#"{"status":"APPROVED","expiresAt":"2030-01-01T00:00:00.000Z"}"#;
+        assert_eq!(run(&field, other, long).2.expires_at.as_deref(), Some(SIGNED));
+        assert_eq!(run("", &approved, long).2.expires_at.as_deref(), Some(SIGNED));
+
+        // A gateway that predates the field.
+        let (opened, _, waited) = run("", r#"{"status":"APPROVED"}"#, long);
+        assert_eq!(opened.expires_at, None);
+        assert_eq!(waited.expires_at, None);
     }
 
     #[test]

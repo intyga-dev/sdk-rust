@@ -3,6 +3,17 @@
 All notable changes to `intyga-sdk` (Rust) are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow [SemVer](https://semver.org/).
 
+## [2.5.0]
+
+- **The approval's signed expiry is exposed.** `authorize` and `status` return `expires_at`, the exact value
+  the approver signs, and `require_approval` keeps it on every result that came from a challenge, a locally
+  expired wait included. It limits signing, redemption and offline verification alike. Absent against a
+  gateway that does not send it. `AuthorizeResponse` and `ApprovalResult` gain
+  the public field, so code that builds either with a struct literal must add it.
+- The `timeout_seconds` documentation now states the range (1 to 86,400 seconds), the hosted default (120) and
+  the 300-second ceiling for an AI agent's request.
+- Depends on `intyga-verify` 2.6.1 (was 2.6.0). No change to verification.
+
 ## [2.4.1]
 
 - Depends on `intyga-verify` 2.6.0 (was 2.5.0), which reports DEWP 1.3.0 late

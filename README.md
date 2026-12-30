@@ -97,6 +97,10 @@ if !c.ok {
 }
 ```
 
+`authorize` and `status` both return `expires_at`, the exact value the approver signs. It limits signing,
+`consume` and offline verification alike. Pass `timeout_seconds` (seconds, 1 to 86,400; 120 on the hosted service when
+omitted) if you act later than that; an AI agent's request is held to 300.
+
 A refused redemption is an `Err(GatewayError)`. The gateway answers `409`, and `refusal` carries the
 closed code from its `x-intyga-refusal` response header when there is one: `Some("already_used")`,
 `Some("action_mismatch")`, `Some("withdrawn")` and the rest of `AUTHORIZATION_REFUSALS`. A code
